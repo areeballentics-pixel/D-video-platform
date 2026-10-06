@@ -54,6 +54,7 @@ pub struct JobInfo {
     pub batch_id: Option<String>,
     /// Human-readable batch name (= the folder name). None for single-file jobs.
     pub batch_name: Option<String>,
+    pub stage: Option<String>,
 }
 
 
@@ -84,6 +85,7 @@ impl JobInfo {
             cancel_requested: false,
             batch_id: None,
             batch_name: None,
+            stage: None,
         }
     }
 }

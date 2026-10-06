@@ -6,6 +6,7 @@ export interface WatchedFolderConfig {
   auto_create_course: boolean;
   last_scanned_at?: string | null;
   last_status?: string | null;
+  compress?: boolean;
 }
 
 // Typed wrappers around Tauri's invoke() — keeps page components from
@@ -43,6 +44,7 @@ export const tauri = {
     title: string,
     qualityLabel?: string,
     existingVideoId?: string,
+    compress: boolean = true,
   ) =>
     invoke<JobInfo>("start_encryption_job", {
       input: {
@@ -50,17 +52,18 @@ export const tauri = {
         title,
         quality_label: qualityLabel ?? null,
         existing_video_id: existingVideoId ?? null,
+        compress,
       },
     }),
   cancelJob: (jobId: string) => invoke<void>("cancel_job", { jobId }),
-  startFolderBatch: (folderPath: string, batchName?: string) =>
+  startFolderBatch: (folderPath: string, batchName?: string, compress: boolean = true) =>
     invoke<{ batch_id: string; batch_name: string; queued: number; skipped: number; jobs: JobInfo[] }>("start_folder_batch", {
-      input: { folder_path: folderPath, batch_name: batchName ?? null },
+      input: { folder_path: folderPath, batch_name: batchName ?? null, compress },
     }),
   getWatchedFolders: () => invoke<WatchedFolderConfig[]>("get_watched_folders"),
-  addWatchedFolder: (path: string, batchName: string, autoCreateCourse: boolean = true) =>
+  addWatchedFolder: (path: string, batchName: string, autoCreateCourse: boolean = true, compress: boolean = true) =>
     invoke<WatchedFolderConfig>("add_watched_folder", {
-      input: { path, batch_name: batchName, auto_create_course: autoCreateCourse },
+      input: { path, batch_name: batchName, auto_create_course: autoCreateCourse, compress },
     }),
   toggleWatchedFolder: (id: string, enabled: boolean) =>
     invoke<void>("toggle_watched_folder", { id, enabled }),
@@ -68,6 +71,8 @@ export const tauri = {
     invoke<void>("remove_watched_folder", { id }),
   scanWatchedFoldersNow: () =>
     invoke<number>("scan_watched_folders_now"),
+  checkFfmpegStatus: () =>
+    invoke<{ available: boolean; path: string | null }>("check_ffmpeg_status"),
   submitDownloadUrls: (jobId: string, urls: Record<string, string>) =>
     invoke<JobInfo>("submit_download_urls", { input: { job_id: jobId, urls } }),
 

@@ -6,6 +6,7 @@ pub mod errors;
 pub mod jobs;
 pub mod keystore;
 pub mod mp4_probe;
+pub mod compress;
 pub mod pipeline;
 pub mod state;
 
@@ -38,6 +39,7 @@ pub fn run() {
             commands::submit_download_urls,
             commands::set_settings,
             commands::get_app_version,
+            commands::check_ffmpeg_status,
             commands::get_device_info,
             commands::get_api_auth,
             commands::start_folder_batch,

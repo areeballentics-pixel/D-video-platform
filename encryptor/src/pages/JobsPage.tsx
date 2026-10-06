@@ -63,6 +63,14 @@ export default function JobsPage() {
   const [customTitle, setCustomTitle] = useState("");
   const [singleSubmitting, setSingleSubmitting] = useState(false);
   const [singleError, setSingleError] = useState("");
+  const [compressSingle, setCompressSingle] = useState(true);
+  const [compressBatch, setCompressBatch] = useState(true);
+  const [compressWatch, setCompressWatch] = useState(true);
+  const [ffmpegStatus, setFfmpegStatus] = useState<{ available: boolean; path: string | null } | null>(null);
+
+  useEffect(() => {
+    tauri.checkFfmpegStatus().then(setFfmpegStatus).catch(() => {});
+  }, []);
 
   // Folder batch state
   const [batch, setBatch] = useState<{
@@ -148,7 +156,7 @@ export default function JobsPage() {
     if (!newWatchPath) return;
     setWatchMessage("");
     try {
-      await tauri.addWatchedFolder(newWatchPath, newWatchName || "Batch", true);
+      await tauri.addWatchedFolder(newWatchPath, newWatchName || "Batch", true, compressWatch);
       setNewWatchPath(null);
       setNewWatchName("");
       setWatchMessage("Watched folder added! Videos dropped here will be auto-encrypted.");
@@ -286,7 +294,7 @@ export default function JobsPage() {
       const base = pickedFile.replace(/\\/g, "/").split("/").pop() || "video";
       const autoTitle = base.lastIndexOf(".") !== -1 ? base.substring(0, base.lastIndexOf(".")) : base;
       const title = customTitle.trim() || autoTitle || "video";
-      const job = await tauri.startEncryptionJob(pickedFile, title);
+      const job = await tauri.startEncryptionJob(pickedFile, title, undefined, undefined, compressSingle);
       setJobs((prev) => [job, ...prev]);
       setPickedFile(null);
       setCustomTitle("");
@@ -354,7 +362,7 @@ export default function JobsPage() {
       }
 
       // Step 2: Queue all videos in the folder for encryption
-      const result = await tauri.startFolderBatch(batch.folderPath, batchName);
+      const result = await tauri.startFolderBatch(batch.folderPath, batchName, compressBatch);
 
       // Step 3: Register batch in batchCourseMap
       saveBatchCourseMap((prev) => ({
@@ -420,7 +428,14 @@ export default function JobsPage() {
         </div>
 
         {/* Tab Toggle: Single Video vs Folder Batch */}
-        <div className="flex rounded-lg bg-slate-900 p-1 border border-slate-800">
+        <div className="flex items-center gap-3">
+          {ffmpegStatus?.available && (
+            <div className="flex items-center gap-1.5 rounded-full bg-emerald-950/70 border border-emerald-800 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              <span>70% Compression Ready</span>
+            </div>
+          )}
+          <div className="flex rounded-lg bg-slate-900 p-1 border border-slate-800">
           <button
             type="button"
             onClick={() => setMode("single")}
@@ -457,6 +472,7 @@ export default function JobsPage() {
             <EyeIcon className="w-3.5 h-3.5" />
             Auto-Watch Folders
           </button>
+          </div>
         </div>
       </div>
 
@@ -499,6 +515,26 @@ export default function JobsPage() {
           <p className="text-xs text-slate-500">
             Resolution and quality label are auto-detected from dimensions. The file is encrypted directly without transcoding.
           </p>
+
+          <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+            <label className="flex items-center gap-2.5 cursor-pointer select-none text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={compressSingle}
+                onChange={(e) => setCompressSingle(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+              />
+              <span className="font-semibold text-slate-200">
+                Compress video before encryption
+              </span>
+              <span className="rounded bg-indigo-950/80 border border-indigo-700/60 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
+                ~70% size reduction ? crisp 1080p
+              </span>
+            </label>
+            <p className="mt-1 pl-6 text-[11px] text-slate-500">
+              Optimizes file size with H.264 CRF 26 + AAC 128k to speed up Google Drive syncing and student playback while preserving sharp text and diagrams.
+            </p>
+          </div>
 
           <button
             type="button"
@@ -590,6 +626,26 @@ export default function JobsPage() {
             </label>
           </div>
 
+          <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+            <label className="flex items-center gap-2.5 cursor-pointer select-none text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={compressBatch}
+                onChange={(e) => setCompressBatch(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+              />
+              <span className="font-semibold text-slate-200">
+                Compress all videos before encryption
+              </span>
+              <span className="rounded bg-indigo-950/80 border border-indigo-700/60 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
+                ~70% size reduction ? faster uploads
+              </span>
+            </label>
+            <p className="mt-1 pl-6 text-[11px] text-slate-500">
+              Every video in this folder will be compressed before AES-256 encryption, saving gigabytes of storage and bandwidth.
+            </p>
+          </div>
+
           <button
             type="button"
             disabled={!batch.folderPath || batch.submitting}
@@ -660,6 +716,18 @@ export default function JobsPage() {
                 + Add Watcher
               </button>
             </div>
+
+            <label className="flex items-center gap-2 cursor-pointer select-none text-xs text-slate-300 pt-1">
+              <input
+                type="checkbox"
+                checked={compressWatch}
+                onChange={(e) => setCompressWatch(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
+              />
+              <span className="text-slate-300">
+                Auto-compress incoming videos before encryption (~70% size reduction)
+              </span>
+            </label>
             {newWatchPath && (
               <p className="text-[11px] text-slate-400 truncate">
                 Selected: <span className="font-mono text-slate-300">{newWatchPath}</span>
@@ -938,6 +1006,11 @@ function JobCard({
         </div>
 
         <div className="flex items-center gap-2">
+          {job.stage && (
+            <span className="rounded-full bg-indigo-950/90 border border-indigo-700 px-2 py-0.5 text-[10px] font-semibold text-indigo-300 animate-pulse">
+              {job.stage}
+            </span>
+          )}
           <StatusBadge status={job.status} />
           {job.status === "running" && onCancel && (
             <button
@@ -954,6 +1027,7 @@ function JobCard({
       {job.status === "running" && (
         <div className="space-y-1 pt-1">
           <div className="flex justify-between text-xs text-slate-400">
+              <span>{job.stage || "Processing..."}</span>
             <span>
               {mbProcessed} / {mbTotal} MB
             </span>

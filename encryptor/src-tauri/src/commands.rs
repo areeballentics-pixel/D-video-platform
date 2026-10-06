@@ -259,6 +259,8 @@ pub struct StartJobInput {
     /// If None, a new UUID is generated and a brand-new Video row is created
     /// when the encryption is registered with the server.
     pub existing_video_id: Option<String>,
+    #[serde(default)]
+    pub compress: Option<bool>,
 }
 
 
@@ -335,135 +337,23 @@ pub async fn start_encryption_job(
     let job = state.jobs.add(job);
     jobs::emit_update(&app, &job);
 
-    // Spawn the runner. Cloning Arcs is cheap; the spawned task lives until
-    // encryption + registration finish. We hand the runner its own copy of
-    // the job snapshot and return the original to React for immediate UI.
-    let runner_job = job.clone();
-    let job_id = job.id.clone();
-    let app_handle = app.clone();
-    let api = state.api.clone();
-    let jobs_reg = state.jobs.clone();
-    let semaphore = state.job_semaphore.clone();
-    let master_key = state
-        .master_key
-        .lock()
-        .await
-        .expect("checked above");
+        let compress = input.compress.unwrap_or(true);
+    let master_key = *state.master_key.lock().await.as_ref().expect("checked above");
 
-    tokio::spawn(async move {
-        // Wait for a free slot.
-        let _permit = semaphore.acquire().await.ok();
-
-        // Mark running + record start time.
-        let started = chrono_now();
-        let updated = jobs_reg.update(&job_id, |j| {
-            if j.cancel_requested {
-                j.status = status::CANCELLED.to_string();
-                j.finished_at = Some(started.clone());
-            } else {
-                j.status = status::RUNNING.to_string();
-                j.started_at = Some(started);
-            }
-        });
-        if let Some(j) = updated {
-            jobs::emit_update(&app_handle, &j);
-            if j.status == status::CANCELLED {
-                return;
-            }
-        }
-
-        // Run the pipeline on a blocking thread (file I/O + AES) so we
-        // don't pin a tokio worker for the whole encryption.
-        let inputs = EncryptJobInputs {
-            input_path: PathBuf::from(&runner_job.input_path),
-            output_path: output_path.clone(),
-            video_id,
-            tenant_id,
-            master_key,
-            title: runner_job.title.clone(),
-            quality_label: quality_label.clone(),
-            meta: meta.clone(),
-        };
-
-        let app_for_progress = app_handle.clone();
-        let jobs_for_progress = jobs_reg.clone();
-        let job_id_for_progress = job_id.clone();
-
-        let encrypt_result = tokio::task::spawn_blocking(move || {
-            pipeline::encrypt_to_svf(inputs, |bytes_processed, bytes_total| {
-                if let Some(j) = jobs_for_progress.update(&job_id_for_progress, |j| {
-                    j.bytes_processed = bytes_processed;
-                    j.bytes_total = bytes_total;
-                }) {
-                    jobs::emit_update(&app_for_progress, &j);
-                }
-            })
-        })
-        .await;
-
-        let res = match encrypt_result {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                fail_job(&jobs_reg, &app_handle, &job_id, e.to_string());
-                return;
-            }
-            Err(e) => {
-                fail_job(&jobs_reg, &app_handle, &job_id, format!("task join: {}", e));
-                return;
-            }
-        };
-
-        // Register the encryption with the server.
-        let mut params_map: BTreeMap<String, QualityEncryptionParams> = BTreeMap::new();
-        params_map.insert(
-            quality_label.clone(),
-            QualityEncryptionParams {
-                salt: res.encryption_salt_hex.clone(),
-                nonce: res.encryption_nonce_hex.clone(),
-            },
-        );
-        let mut hashes: BTreeMap<String, String> = BTreeMap::new();
-        hashes.insert(quality_label.clone(), res.content_hash_hex.clone());
-        let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
-        sizes.insert(quality_label.clone(), res.svf_file_size);
-
-        let request = RegisterEncryptedVideoRequest {
-            video_id: video_id.to_string(),
-            title: runner_job.title.clone(),
-            duration_ms: res.duration_ms,
-            qualities: vec![quality_label.clone()],
-            encryption_params: params_map,
-            content_hashes: hashes,
-            file_sizes: sizes,
-        };
-
-        match api.register_encrypted_video(&request).await {
-            Ok(server_resp) => {
-                if let Some(j) = jobs_reg.update(&job_id, |j| {
-                    // Always LIVE on successful registration. Drive URLs are
-                    // optional — the institute can distribute by USB / pendrive
-                    // / direct copy too, so an empty download_urls map is
-                    // valid and shouldn't block the workflow with an
-                    // "awaiting urls" badge.
-                    j.status = status::LIVE.to_string();
-                    j.finished_at = Some(chrono_now());
-                    j.svf_file_size = Some(res.svf_file_size);
-                    j.content_hash_hex = Some(res.content_hash_hex.clone());
-                    j.needs_download_urls_for = server_resp.needs_download_urls_for.clone();
-                }) {
-                    jobs::emit_update(&app_handle, &j);
-                }
-            }
-            Err(e) => {
-                fail_job(
-                    &jobs_reg,
-                    &app_handle,
-                    &job_id,
-                    format!("register-encrypted: {}", e),
-                );
-            }
-        }
-    });
+    spawn_pipeline_task(
+        app.clone(),
+        state.api.clone(),
+        state.jobs.clone(),
+        state.job_semaphore.clone(),
+        job.clone(),
+        output_path,
+        meta,
+        video_id,
+        tenant_id,
+        master_key,
+        quality_label,
+        compress,
+    );
 
     Ok(job)
 }
@@ -474,6 +364,7 @@ fn fail_job(reg: &Arc<jobs::JobRegistry>, app: &AppHandle, job_id: &str, err: St
         j.status = status::FAILED.to_string();
         j.finished_at = Some(chrono_now());
         j.error_message = Some(err);
+        j.stage = None;
     }) {
         jobs::emit_update(app, &j);
     }
@@ -489,6 +380,22 @@ fn chrono_now() -> String {
     // Plain seconds-since-epoch is enough for the dashboard's "X minutes ago"
     // logic. We don't need full RFC3339 here; React formats from this.
     format!("{}", n)
+}
+
+
+#[derive(Debug, serde::Serialize)]
+pub struct FfmpegStatus {
+    pub available: bool,
+    pub path: Option<String>,
+}
+
+#[tauri::command]
+pub fn check_ffmpeg_status() -> FfmpegStatus {
+    let p = crate::compress::find_ffmpeg();
+    FfmpegStatus {
+        available: p.is_some(),
+        path: p.map(|pb| pb.to_string_lossy().to_string()),
+    }
 }
 
 
@@ -657,6 +564,8 @@ pub struct StartFolderBatchInput {
     pub folder_path: String,
     /// If empty or None, the folder's own name is used as the batch name.
     pub batch_name: Option<String>,
+    #[serde(default)]
+    pub compress: Option<bool>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -693,6 +602,8 @@ pub async fn start_folder_batch(
                 .into(),
         ));
     }
+
+    let compress = input.compress.unwrap_or(true);
 
     // -- 2. Resolve batch name -------------------------------------------------
     let folder = std::path::Path::new(&input.folder_path);
@@ -817,6 +728,7 @@ pub async fn start_folder_batch(
             tenant_id,
             master_key,
             quality_label,
+            compress,
         );
 
         queued_jobs.push(job);
@@ -845,6 +757,7 @@ fn spawn_pipeline_task(
     tenant_id: Uuid,
     master_key: [u8; 32],
     quality_label: String,
+    compress: bool,
 ) {
     let job_id = runner_job.id.clone();
 
@@ -868,15 +781,89 @@ fn spawn_pipeline_task(
             }
         }
 
+        let mut actual_input_path = PathBuf::from(&runner_job.input_path);
+        let mut temp_compressed_to_cleanup: Option<PathBuf> = None;
+
+        if compress && crate::compress::is_ffmpeg_available() {
+            let duration_ms = meta.duration_ms;
+            let orig_size = std::fs::metadata(&actual_input_path).map(|m| m.len()).unwrap_or(0);
+
+            let app_for_comp = app_handle.clone();
+            let jobs_for_comp = jobs_reg.clone();
+            let job_id_for_comp = job_id.clone();
+
+            if let Some(j) = jobs_for_comp.update(&job_id_for_comp, |j| {
+                j.stage = Some("Compressing video (~70% smaller)...".to_string());
+                j.bytes_total = orig_size;
+                j.bytes_processed = 0;
+            }) {
+                jobs::emit_update(&app_for_comp, &j);
+            }
+
+            let input_clone = actual_input_path.clone();
+            let comp_result = tokio::task::spawn_blocking(move || {
+                crate::compress::compress_video(&input_clone, duration_ms, |pct| {
+                    let processed = ((pct as f64 / 100.0) * orig_size as f64) as u64;
+                    if let Some(j) = jobs_for_comp.update(&job_id_for_comp, |j| {
+                        j.stage = Some(format!("Compressing video ({:.0}%)...", pct));
+                        j.bytes_processed = processed;
+                    }) {
+                        jobs::emit_update(&app_for_comp, &j);
+                    }
+                })
+            }).await;
+
+            match comp_result {
+                Ok(Ok(Some(compressed_path))) => {
+                    let comp_size = std::fs::metadata(&compressed_path).map(|m| m.len()).unwrap_or(0);
+                    let ratio = if orig_size > 0 {
+                        (1.0 - (comp_size as f64 / orig_size as f64)) * 100.0
+                    } else {
+                        0.0
+                    };
+                    log::info!(
+                        "Video compression successful! Reduced size from {} to {} bytes ({:.1}% saved)",
+                        orig_size, comp_size, ratio
+                    );
+                    actual_input_path = compressed_path.clone();
+                    temp_compressed_to_cleanup = Some(compressed_path);
+                }
+                Ok(Ok(None)) => {
+                    log::info!("Compression skipped or did not reduce size. Using original video.");
+                }
+                Ok(Err(e)) => {
+                    log::warn!("Compression failed ({}), falling back to original video.", e);
+                }
+                Err(e) => {
+                    log::warn!("Compression task joined with error: {}", e);
+                }
+            }
+        }
+
+        let final_meta = if temp_compressed_to_cleanup.is_some() {
+            mp4_probe::probe(&actual_input_path).unwrap_or_else(|_| meta.clone())
+        } else {
+            meta.clone()
+        };
+
+        let final_size = std::fs::metadata(&actual_input_path).map(|m| m.len()).unwrap_or(0);
+        if let Some(j) = jobs_reg.update(&job_id, |j| {
+            j.stage = Some("Encrypting AES-256...".to_string());
+            j.bytes_total = final_size;
+            j.bytes_processed = 0;
+        }) {
+            jobs::emit_update(&app_handle, &j);
+        }
+
         let inputs = EncryptJobInputs {
-            input_path: PathBuf::from(&runner_job.input_path),
+            input_path: actual_input_path.clone(),
             output_path: output_path.clone(),
             video_id,
             tenant_id,
             master_key,
             title: runner_job.title.clone(),
             quality_label: quality_label.clone(),
-            meta: meta.clone(),
+            meta: final_meta,
         };
 
         let app_for_progress = app_handle.clone();
@@ -885,17 +872,19 @@ fn spawn_pipeline_task(
 
         let encrypt_result = tokio::task::spawn_blocking(move || {
             pipeline::encrypt_to_svf(inputs, |bytes_processed, bytes_total| {
-                if let Some(j) =
-                    jobs_for_progress.update(&job_id_for_progress, |j| {
-                        j.bytes_processed = bytes_processed;
-                        j.bytes_total = bytes_total;
-                    })
-                {
+                if let Some(j) = jobs_for_progress.update(&job_id_for_progress, |j| {
+                    j.bytes_processed = bytes_processed;
+                    j.bytes_total = bytes_total;
+                }) {
                     jobs::emit_update(&app_for_progress, &j);
                 }
             })
         })
         .await;
+
+        if let Some(tmp) = temp_compressed_to_cleanup {
+            let _ = std::fs::remove_file(&tmp);
+        }
 
         let res = match encrypt_result {
             Ok(Ok(r)) => r,
@@ -939,7 +928,9 @@ fn spawn_pipeline_task(
                     j.finished_at = Some(chrono_now());
                     j.svf_file_size = Some(res.svf_file_size);
                     j.content_hash_hex = Some(res.content_hash_hex.clone());
+                    j.output_path = Some(output_path.to_string_lossy().to_string());
                     j.needs_download_urls_for = server_resp.needs_download_urls_for.clone();
+                    j.stage = None;
                 }) {
                     jobs::emit_update(&app_handle, &j);
                 }
@@ -964,6 +955,8 @@ pub struct AddWatchedFolderInput {
     pub batch_name: String,
     #[serde(default)]
     pub auto_create_course: bool,
+    #[serde(default)]
+    pub compress: Option<bool>,
 }
 
 #[tauri::command]
@@ -1010,6 +1003,7 @@ pub async fn add_watched_folder(
         auto_create_course: input.auto_create_course,
         last_scanned_at: None,
         last_status: Some("Active".into()),
+        compress: input.compress.unwrap_or(true),
     };
 
     cfg.watched_folders.push(item.clone());
@@ -1195,6 +1189,7 @@ pub async fn scan_watched_folders_internal(app: &AppHandle) -> Result<usize, App
                 tenant_id,
                 master_key,
                 quality_label,
+                wf.compress,
             );
 
             total_queued += 1;
