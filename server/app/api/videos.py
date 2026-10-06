@@ -26,6 +26,7 @@ from app.services.key_service import (
     DeviceMismatch,
     LicenseInvalid,
     VideoNotFound,
+    claim_playback_stream,
     get_user_licensed_keys,
     get_video_key,
 )
@@ -104,6 +105,9 @@ async def get_video_key_endpoint(
     video = (await session.execute(
         select(Video).where(Video.id == vid, Video.tenant_id == user.tenant_id)
     )).scalar_one()
+
+    # Single-device concurrent playback enforcement (QA Req 4)
+    await claim_playback_stream(user.id, body.device_fingerprint)
 
     return VideoKeyResponse(
         key=hex_key,

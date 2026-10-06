@@ -268,3 +268,67 @@ async def get_user_licensed_keys(
             })
 
     return bundle
+
+
+# --- Single-device concurrent playback enforcement (QA Req 4) ---
+PLAYBACK_STREAM_TTL_SECONDS = 45
+
+
+async def claim_playback_stream(user_id: uuid.UUID, device_fingerprint: str) -> None:
+    """Register or take over the active playback stream for a user on this device."""
+    if not device_fingerprint:
+        return
+    try:
+        from app.core.redis import get_redis
+        r = get_redis()
+        key = f"active_playback:{user_id}"
+        await r.set(key, device_fingerprint, ex=PLAYBACK_STREAM_TTL_SECONDS)
+        logger.info(
+            "claim_playback_stream: user=%s fp=%s ttl=%ds",
+            user_id, device_fingerprint[:12], PLAYBACK_STREAM_TTL_SECONDS,
+        )
+    except Exception as e:
+        logger.warning("claim_playback_stream Redis error (non-fatal): %s", e)
+
+
+async def release_playback_stream(user_id: uuid.UUID, device_fingerprint: str) -> None:
+    """Release the active playback stream when playback stops cleanly."""
+    if not device_fingerprint:
+        return
+    try:
+        from app.core.redis import get_redis
+        r = get_redis()
+        key = f"active_playback:{user_id}"
+        current = await r.get(key)
+        if current == device_fingerprint:
+            await r.delete(key)
+            logger.info("release_playback_stream: user=%s fp=%s released", user_id, device_fingerprint[:12])
+    except Exception as e:
+        logger.warning("release_playback_stream Redis error (non-fatal): %s", e)
+
+
+async def check_playback_stream(user_id: uuid.UUID, device_fingerprint: str) -> bool:
+    """Check if this device is authorized to continue streaming (single-device enforcement).
+
+    Returns True if this device is the active streamer or no lease exists.
+    Returns False if another device has claimed the stream for this student.
+    """
+    if not device_fingerprint:
+        return True
+    try:
+        from app.core.redis import get_redis
+        r = get_redis()
+        key = f"active_playback:{user_id}"
+        active_fp = await r.get(key)
+        if active_fp and active_fp != device_fingerprint:
+            logger.warning(
+                "check_playback_stream CONFLICT: user=%s caller_fp=%s active_fp=%s -> REJECTING",
+                user_id, device_fingerprint[:12], active_fp[:12],
+            )
+            return False
+        # Either no stream active or this device is active -> refresh lease
+        await r.set(key, device_fingerprint, ex=PLAYBACK_STREAM_TTL_SECONDS)
+        return True
+    except Exception as e:
+        logger.warning("check_playback_stream Redis error (non-fatal): %s", e)
+        return True

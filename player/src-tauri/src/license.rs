@@ -78,6 +78,8 @@ struct VideoKeyResponse {
 #[derive(Debug, Deserialize)]
 struct ValidateResponse {
     valid: bool,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 // ─── Persistent auth state (saved to disk) ───
@@ -430,6 +432,7 @@ impl LicenseManager {
         &mut self,
         video_id: &str,
         fingerprint: &str,
+        claim_stream: bool,
     ) -> Result<bool, AppError> {
         let token = self
             .access_token
@@ -442,6 +445,7 @@ impl LicenseManager {
         let body = serde_json::json!({
             "video_id": video_id,
             "device_fingerprint": fingerprint,
+            "claim_stream": claim_stream,
         });
 
         let response = self
@@ -462,12 +466,17 @@ impl LicenseManager {
 
         let validate_resp: ValidateResponse = response.json().await?;
 
-        if validate_resp.valid {
-            self.last_online_validation = Some(Utc::now());
-            let _ = self.save_auth_cache();
+        if !validate_resp.valid {
+            let msg = validate_resp
+                .message
+                .unwrap_or_else(|| "Your access to this video has been revoked.".to_string());
+            return Err(AppError::License(msg));
         }
 
-        Ok(validate_resp.valid)
+        self.last_online_validation = Some(Utc::now());
+        let _ = self.save_auth_cache();
+
+        Ok(true)
     }
 
     /// Fetch all batches / courses the student is enrolled in with their video playlists.
@@ -1073,20 +1082,19 @@ impl RevalidationMonitor {
 
         tokio::spawn(async move {
             use tauri::Emitter;
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(120));
-            // Do NOT consume the first tick — validate IMMEDIATELY at playback
-            // start. A student playing from the cached offline bundle never
-            // contacts the server otherwise, so a revoked enrollment or a
-            // SUSPENDED tenant would only take effect 120s later. Validating now
-            // cuts playback off within ~1s when online. Offline, the check
-            // errors and we stay silent, preserving the 20-day offline grace.
+            // 15s re-validation loop for responsive single-device concurrency eviction (Req 4)
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut is_first_tick = true;
 
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
+                        let claim = is_first_tick;
+                        is_first_tick = false;
+
                         let result = {
                             let mut lm = license_manager.lock().await;
-                            lm.validate_license(&video_id, &fingerprint).await
+                            lm.validate_license(&video_id, &fingerprint, claim).await
                         };
                         match result {
                             Ok(true) => {}
@@ -1098,17 +1106,12 @@ impl RevalidationMonitor {
                                 break;
                             }
                             Err(AppError::License(msg)) => {
-                                // Stop only on genuine access loss. Deliberately do
-                                // NOT match "expired": a 401 yields "Session expired"
-                                // because the 2h access token lapsed (there is no
-                                // refresh path) — that must NOT stop playback within
-                                // the offline grace. Real revocation/deletion arrives
-                                // as Ok(false) above, or as 403 "Access denied …
-                                // revoked" (caught by denied/revoke).
                                 let m = msg.to_lowercase();
                                 if m.contains("revoke")
                                     || m.contains("denied")
                                     || m.contains("suspend")
+                                    || m.contains("another device")
+                                    || m.contains("one device")
                                 {
                                     let _ = app_handle.emit("access-revoked", msg);
                                     break;

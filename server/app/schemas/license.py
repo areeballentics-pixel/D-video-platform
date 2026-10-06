@@ -6,6 +6,7 @@ from pydantic import BaseModel
 class LicenseValidateRequest(BaseModel):
     video_id: str
     device_fingerprint: str
+    claim_stream: bool = False
 
 
 class LicenseValidateResponse(BaseModel):

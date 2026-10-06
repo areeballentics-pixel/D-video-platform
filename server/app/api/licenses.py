@@ -1,5 +1,6 @@
 """License endpoints — validation."""
 
+import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,9 +9,15 @@ from app.config import settings
 from app.database import get_db
 from app.models.user import User
 from app.schemas.license import LicenseValidateRequest, LicenseValidateResponse
-from app.services.key_service import DeviceMismatch, LicenseInvalid, VideoNotFound, validate_license
-
-import uuid
+from app.services.key_service import (
+    DeviceMismatch,
+    LicenseInvalid,
+    VideoNotFound,
+    claim_playback_stream,
+    check_playback_stream,
+    release_playback_stream,
+    validate_license,
+)
 
 router = APIRouter()
 
@@ -38,7 +45,7 @@ async def validate_license_endpoint(
             detail=str(e),
         )
     except VideoNotFound as e:
-        # Deleted/unknown video → no longer licensed, so the player's live
+        # Deleted/unknown video -> no longer licensed, so the player's live
         # re-check stops in-progress playback (QA SP-014).
         return LicenseValidateResponse(
             valid=False,
@@ -52,8 +59,32 @@ async def validate_license_endpoint(
             offline_grace_days=0,
         )
 
+    # ── Single-device concurrent playback enforcement (QA Req 4) ──
+    # If starting playback, claim the active stream lease.
+    # If re-validating during playback, check that no other device has taken over.
+    if body.claim_stream:
+        await claim_playback_stream(user.id, body.device_fingerprint)
+    else:
+        is_stream_allowed = await check_playback_stream(user.id, body.device_fingerprint)
+        if not is_stream_allowed:
+            return LicenseValidateResponse(
+                valid=False,
+                message="Playback started on another device. Only one device may play at a time.",
+                offline_grace_days=0,
+            )
+
     return LicenseValidateResponse(
         valid=True,
         offline_grace_days=settings.DEFAULT_OFFLINE_GRACE_DAYS,
         message="License valid",
     )
+
+
+@router.post("/release")
+async def release_license_endpoint(
+    body: LicenseValidateRequest,
+    user: User = Depends(get_current_user),
+):
+    """Release the active playback stream lease when video stops."""
+    await release_playback_stream(user.id, body.device_fingerprint)
+    return {"status": "released"}

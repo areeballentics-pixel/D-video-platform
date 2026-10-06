@@ -743,9 +743,8 @@ pub async fn start_folder_batch(
         .expect("checked above");
 
     // -- 5. Resolve output directory -------------------------------------------
-    let output_dir = PathBuf::from(
-        cfg.output_dir.clone().unwrap_or_else(default_output_dir),
-    );
+    // Organized in-folder output: create an "encrypted_videos" subfolder inside the selected folder
+    let output_dir = folder.join("encrypted_videos");
     std::fs::create_dir_all(&output_dir)?;
 
     // -- 6. Shared batch id for all jobs in this folder ------------------------
