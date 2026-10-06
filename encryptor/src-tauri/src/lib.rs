@@ -41,10 +41,26 @@ pub fn run() {
             commands::get_device_info,
             commands::get_api_auth,
             commands::start_folder_batch,
+            commands::get_watched_folders,
+            commands::add_watched_folder,
+            commands::toggle_watched_folder,
+            commands::remove_watched_folder,
+            commands::scan_watched_folders_now,
         ])
-        .setup(|_app| {
+        .setup(|app| {
             env_logger::init();
             log::info!("SVP Encryptor v{} started", env!("CARGO_PKG_VERSION"));
+
+            // Background auto-watch folder scanner (Req 5)
+            let app_for_watcher = app.handle().clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+                loop {
+                    interval.tick().await;
+                    let _ = commands::scan_watched_folders_internal(&app_for_watcher).await;
+                }
+            });
+
             Ok(())
         })
         .run(tauri::generate_context!())

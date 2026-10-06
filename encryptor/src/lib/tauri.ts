@@ -1,3 +1,13 @@
+export interface WatchedFolderConfig {
+  id: string;
+  path: string;
+  batch_name: string;
+  enabled: boolean;
+  auto_create_course: boolean;
+  last_scanned_at?: string | null;
+  last_status?: string | null;
+}
+
 // Typed wrappers around Tauri's invoke() — keeps page components from
 // guessing at command names or argument shapes.
 
@@ -47,6 +57,17 @@ export const tauri = {
     invoke<{ batch_id: string; batch_name: string; queued: number; skipped: number; jobs: JobInfo[] }>("start_folder_batch", {
       input: { folder_path: folderPath, batch_name: batchName ?? null },
     }),
+  getWatchedFolders: () => invoke<WatchedFolderConfig[]>("get_watched_folders"),
+  addWatchedFolder: (path: string, batchName: string, autoCreateCourse: boolean = true) =>
+    invoke<WatchedFolderConfig>("add_watched_folder", {
+      input: { path, batch_name: batchName, auto_create_course: autoCreateCourse },
+    }),
+  toggleWatchedFolder: (id: string, enabled: boolean) =>
+    invoke<void>("toggle_watched_folder", { id, enabled }),
+  removeWatchedFolder: (id: string) =>
+    invoke<void>("remove_watched_folder", { id }),
+  scanWatchedFoldersNow: () =>
+    invoke<number>("scan_watched_folders_now"),
   submitDownloadUrls: (jobId: string, urls: Record<string, string>) =>
     invoke<JobInfo>("submit_download_urls", { input: { job_id: jobId, urls } }),
 

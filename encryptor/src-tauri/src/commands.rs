@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde::Serialize;
-use tauri::{AppHandle, State};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::api_client::{
@@ -674,7 +674,7 @@ pub async fn start_folder_batch(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<FolderBatchResult, AppError> {
-    // -- 1. Same preflight checks as start_encryption_job ---------------------
+    // -- 1. Preflight checks ---------------------------------------------------
     if state.master_key.lock().await.is_none() {
         return Err(AppError::Auth(
             "Master key not loaded - register the encryptor first".into(),
@@ -689,9 +689,7 @@ pub async fn start_folder_batch(
         .map_err(|_| AppError::Validation("tenant_id is not a UUID".into()))?;
     if cfg.master_key_tenant_id.as_deref() != Some(tenant_id_str.as_str()) {
         return Err(AppError::Auth(
-            "The loaded master key isn't confirmed for the tenant you're logged \
-             into. Re-register the encryptor for this tenant (Register Encryptor) \
-             before encrypting."
+            "The loaded master key isn't confirmed for the tenant you're logged              into. Re-register the encryptor for this tenant (Register Encryptor)              before encrypting."
                 .into(),
         ));
     }
@@ -718,15 +716,20 @@ pub async fn start_folder_batch(
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| VIDEO_EXTS.contains(&e.to_lowercase().as_str()))
-                    .unwrap_or(false)
+            if !p.is_file() {
+                return false;
+            }
+            let file_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name.starts_with('.') || file_name.starts_with('~') {
+                return false;
+            }
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| VIDEO_EXTS.contains(&e.to_lowercase().as_str()))
+                .unwrap_or(false)
         })
         .collect();
 
-    // Sort alphabetically so jobs are queued in a predictable order.
     video_paths.sort();
 
     if video_paths.is_empty() {
@@ -735,50 +738,60 @@ pub async fn start_folder_batch(
         ));
     }
 
-    // -- 4. Snapshot master key once (same pattern as start_encryption_job) ---
+    // -- 4. Master key snapshot ------------------------------------------------
     let master_key = state
         .master_key
         .lock()
         .await
         .expect("checked above");
 
-    // -- 5. Resolve output directory -------------------------------------------
-    // Organized in-folder output: create an "encrypted_videos" subfolder inside the selected folder
+    // -- 5. Resolve output directory ({folder}/encrypted_videos) --------------
     let output_dir = folder.join("encrypted_videos");
     std::fs::create_dir_all(&output_dir)?;
 
-    // -- 6. Shared batch id for all jobs in this folder ------------------------
     let batch_id = Uuid::new_v4().to_string();
-
     let mut queued_jobs: Vec<JobInfo> = Vec::new();
     let mut skipped: usize = 0;
 
     for video_path in video_paths {
         let path_str = video_path.to_string_lossy().to_string();
 
-        // Validate file - skip (don't abort entire batch) if corrupt/wrong type.
         if let Err(e) = mp4_probe::validate_video_file(&path_str) {
             log::warn!("Folder batch: skipping {:?}: {}", video_path, e);
             skipped += 1;
             continue;
         }
 
-        // Probe for auto-quality label.
         let meta = mp4_probe::probe(&path_str)
             .unwrap_or_else(|_| mp4_probe::VideoMeta::unknown());
         let quality_label = meta.quality_label.clone();
 
-        // Title = filename without extension.
         let title = video_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("video")
             .to_string();
 
-        let video_id = Uuid::new_v4();
-        let output_path = output_dir.join(format!("{}_{}.svf", video_id, quality_label));
+        let output_path = output_dir.join(format!("{}.svf", title));
+        let alt_output_path = output_dir.join(format!("{}_{}.svf", title, quality_label));
 
-        // Build the JobInfo with batch tags.
+        // Smart Deduplication: skip if already encrypted (> 1KB)
+        let already_encrypted = if output_path.exists() {
+            std::fs::metadata(&output_path).map(|m| m.len() > 1024).unwrap_or(false)
+        } else if alt_output_path.exists() {
+            std::fs::metadata(&alt_output_path).map(|m| m.len() > 1024).unwrap_or(false)
+        } else {
+            false
+        };
+
+        if already_encrypted {
+            log::info!("Folder batch: skipping already encrypted: {}", title);
+            skipped += 1;
+            continue;
+        }
+
+        let video_id = Uuid::new_v4();
+
         let mut job = JobInfo::new_queued(
             title.clone(),
             path_str.clone(),
@@ -792,121 +805,19 @@ pub async fn start_folder_batch(
         let job = state.jobs.add(job);
         jobs::emit_update(&app, &job);
 
-        // Spawn encryption task - identical pattern to start_encryption_job.
-        let runner_job = job.clone();
-        let job_id = job.id.clone();
-        let app_handle = app.clone();
-        let api = state.api.clone();
-        let jobs_reg = state.jobs.clone();
-        let semaphore = state.job_semaphore.clone();
-
-        tokio::spawn(async move {
-            let _permit = semaphore.acquire().await.ok();
-
-            let started = chrono_now();
-            let updated = jobs_reg.update(&job_id, |j| {
-                if j.cancel_requested {
-                    j.status = status::CANCELLED.to_string();
-                    j.finished_at = Some(started.clone());
-                } else {
-                    j.status = status::RUNNING.to_string();
-                    j.started_at = Some(started);
-                }
-            });
-            if let Some(j) = updated {
-                jobs::emit_update(&app_handle, &j);
-                if j.status == status::CANCELLED {
-                    return;
-                }
-            }
-
-            let inputs = EncryptJobInputs {
-                input_path: PathBuf::from(&runner_job.input_path),
-                output_path: output_path.clone(),
-                video_id,
-                tenant_id,
-                master_key,
-                title: runner_job.title.clone(),
-                quality_label: quality_label.clone(),
-                meta: meta.clone(),
-            };
-
-            let app_for_progress = app_handle.clone();
-            let jobs_for_progress = jobs_reg.clone();
-            let job_id_for_progress = job_id.clone();
-
-            let encrypt_result = tokio::task::spawn_blocking(move || {
-                pipeline::encrypt_to_svf(inputs, |bytes_processed, bytes_total| {
-                    if let Some(j) =
-                        jobs_for_progress.update(&job_id_for_progress, |j| {
-                            j.bytes_processed = bytes_processed;
-                            j.bytes_total = bytes_total;
-                        })
-                    {
-                        jobs::emit_update(&app_for_progress, &j);
-                    }
-                })
-            })
-            .await;
-
-            let res = match encrypt_result {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    fail_job(&jobs_reg, &app_handle, &job_id, e.to_string());
-                    return;
-                }
-                Err(e) => {
-                    fail_job(&jobs_reg, &app_handle, &job_id, format!("task join: {}", e));
-                    return;
-                }
-            };
-
-            let mut params_map: BTreeMap<String, QualityEncryptionParams> = BTreeMap::new();
-            params_map.insert(
-                quality_label.clone(),
-                QualityEncryptionParams {
-                    salt: res.encryption_salt_hex.clone(),
-                    nonce: res.encryption_nonce_hex.clone(),
-                },
-            );
-            let mut hashes: BTreeMap<String, String> = BTreeMap::new();
-            hashes.insert(quality_label.clone(), res.content_hash_hex.clone());
-            let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
-            sizes.insert(quality_label.clone(), res.svf_file_size);
-
-            let request = RegisterEncryptedVideoRequest {
-                video_id: video_id.to_string(),
-                title: runner_job.title.clone(),
-                duration_ms: res.duration_ms,
-                qualities: vec![quality_label.clone()],
-                encryption_params: params_map,
-                content_hashes: hashes,
-                file_sizes: sizes,
-            };
-
-            match api.register_encrypted_video(&request).await {
-                Ok(server_resp) => {
-                    if let Some(j) = jobs_reg.update(&job_id, |j| {
-                        j.status = status::LIVE.to_string();
-                        j.finished_at = Some(chrono_now());
-                        j.svf_file_size = Some(res.svf_file_size);
-                        j.content_hash_hex = Some(res.content_hash_hex.clone());
-                        j.needs_download_urls_for =
-                            server_resp.needs_download_urls_for.clone();
-                    }) {
-                        jobs::emit_update(&app_handle, &j);
-                    }
-                }
-                Err(e) => {
-                    fail_job(
-                        &jobs_reg,
-                        &app_handle,
-                        &job_id,
-                        format!("register-encrypted: {}", e),
-                    );
-                }
-            }
-        });
+        spawn_pipeline_task(
+            app.clone(),
+            state.api.clone(),
+            state.jobs.clone(),
+            state.job_semaphore.clone(),
+            job.clone(),
+            output_path,
+            meta,
+            video_id,
+            tenant_id,
+            master_key,
+            quality_label,
+        );
 
         queued_jobs.push(job);
     }
@@ -918,4 +829,377 @@ pub async fn start_folder_batch(
         skipped,
         jobs: queued_jobs,
     })
+}
+
+// ─── Shared Pipeline Task Runner ──────────────────────────────────────────
+
+fn spawn_pipeline_task(
+    app_handle: AppHandle,
+    api: Arc<crate::api_client::ApiClient>,
+    jobs_reg: Arc<jobs::JobRegistry>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    runner_job: JobInfo,
+    output_path: PathBuf,
+    meta: mp4_probe::VideoMeta,
+    video_id: Uuid,
+    tenant_id: Uuid,
+    master_key: [u8; 32],
+    quality_label: String,
+) {
+    let job_id = runner_job.id.clone();
+
+    tokio::spawn(async move {
+        let _permit = semaphore.acquire().await.ok();
+
+        let started = chrono_now();
+        let updated = jobs_reg.update(&job_id, |j| {
+            if j.cancel_requested {
+                j.status = status::CANCELLED.to_string();
+                j.finished_at = Some(started.clone());
+            } else {
+                j.status = status::RUNNING.to_string();
+                j.started_at = Some(started);
+            }
+        });
+        if let Some(j) = updated {
+            jobs::emit_update(&app_handle, &j);
+            if j.status == status::CANCELLED {
+                return;
+            }
+        }
+
+        let inputs = EncryptJobInputs {
+            input_path: PathBuf::from(&runner_job.input_path),
+            output_path: output_path.clone(),
+            video_id,
+            tenant_id,
+            master_key,
+            title: runner_job.title.clone(),
+            quality_label: quality_label.clone(),
+            meta: meta.clone(),
+        };
+
+        let app_for_progress = app_handle.clone();
+        let jobs_for_progress = jobs_reg.clone();
+        let job_id_for_progress = job_id.clone();
+
+        let encrypt_result = tokio::task::spawn_blocking(move || {
+            pipeline::encrypt_to_svf(inputs, |bytes_processed, bytes_total| {
+                if let Some(j) =
+                    jobs_for_progress.update(&job_id_for_progress, |j| {
+                        j.bytes_processed = bytes_processed;
+                        j.bytes_total = bytes_total;
+                    })
+                {
+                    jobs::emit_update(&app_for_progress, &j);
+                }
+            })
+        })
+        .await;
+
+        let res = match encrypt_result {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                fail_job(&jobs_reg, &app_handle, &job_id, e.to_string());
+                return;
+            }
+            Err(e) => {
+                fail_job(&jobs_reg, &app_handle, &job_id, format!("task join: {}", e));
+                return;
+            }
+        };
+
+        let mut params_map: BTreeMap<String, QualityEncryptionParams> = BTreeMap::new();
+        params_map.insert(
+            quality_label.clone(),
+            QualityEncryptionParams {
+                salt: res.encryption_salt_hex.clone(),
+                nonce: res.encryption_nonce_hex.clone(),
+            },
+        );
+        let mut hashes: BTreeMap<String, String> = BTreeMap::new();
+        hashes.insert(quality_label.clone(), res.content_hash_hex.clone());
+        let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
+        sizes.insert(quality_label.clone(), res.svf_file_size);
+
+        let request = RegisterEncryptedVideoRequest {
+            video_id: video_id.to_string(),
+            title: runner_job.title.clone(),
+            duration_ms: res.duration_ms,
+            qualities: vec![quality_label.clone()],
+            encryption_params: params_map,
+            content_hashes: hashes,
+            file_sizes: sizes,
+        };
+
+        match api.register_encrypted_video(&request).await {
+            Ok(server_resp) => {
+                if let Some(j) = jobs_reg.update(&job_id, |j| {
+                    j.status = status::LIVE.to_string();
+                    j.finished_at = Some(chrono_now());
+                    j.svf_file_size = Some(res.svf_file_size);
+                    j.content_hash_hex = Some(res.content_hash_hex.clone());
+                    j.needs_download_urls_for = server_resp.needs_download_urls_for.clone();
+                }) {
+                    jobs::emit_update(&app_handle, &j);
+                }
+            }
+            Err(e) => {
+                fail_job(
+                    &jobs_reg,
+                    &app_handle,
+                    &job_id,
+                    format!("register-encrypted-video: {}", e),
+                );
+            }
+        }
+    });
+}
+
+// ─── Auto-Watch Folder System (Req 5) ────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct AddWatchedFolderInput {
+    pub path: String,
+    pub batch_name: String,
+    #[serde(default)]
+    pub auto_create_course: bool,
+}
+
+#[tauri::command]
+pub async fn get_watched_folders(
+    state: State<'_, AppState>,
+) -> Result<Vec<keystore::WatchedFolderConfig>, AppError> {
+    let cfg = state.config.lock().await;
+    Ok(cfg.watched_folders.clone())
+}
+
+#[tauri::command]
+pub async fn add_watched_folder(
+    input: AddWatchedFolderInput,
+    state: State<'_, AppState>,
+) -> Result<keystore::WatchedFolderConfig, AppError> {
+    let p = std::path::Path::new(&input.path);
+    if !p.exists() || !p.is_dir() {
+        return Err(AppError::Validation(
+            "Specified path does not exist or is not a folder".into(),
+        ));
+    }
+
+    let mut cfg = state.config.lock().await;
+    if cfg.watched_folders.iter().any(|wf| wf.path == input.path) {
+        return Err(AppError::Validation(
+            "This folder is already being watched".into(),
+        ));
+    }
+
+    let batch_name = if input.batch_name.trim().is_empty() {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Batch")
+            .to_string()
+    } else {
+        input.batch_name.trim().to_string()
+    };
+
+    let item = keystore::WatchedFolderConfig {
+        id: Uuid::new_v4().to_string(),
+        path: input.path,
+        batch_name,
+        enabled: true,
+        auto_create_course: input.auto_create_course,
+        last_scanned_at: None,
+        last_status: Some("Active".into()),
+    };
+
+    cfg.watched_folders.push(item.clone());
+    keystore::save_config(&cfg)?;
+    Ok(item)
+}
+
+#[tauri::command]
+pub async fn toggle_watched_folder(
+    id: String,
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let mut cfg = state.config.lock().await;
+    if let Some(wf) = cfg.watched_folders.iter_mut().find(|w| w.id == id) {
+        wf.enabled = enabled;
+        wf.last_status = Some(if enabled { "Active".into() } else { "Paused".into() });
+        keystore::save_config(&cfg)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remove_watched_folder(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let mut cfg = state.config.lock().await;
+    cfg.watched_folders.retain(|w| w.id != id);
+    keystore::save_config(&cfg)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn scan_watched_folders_now(
+    app: AppHandle,
+) -> Result<usize, AppError> {
+    scan_watched_folders_internal(&app).await
+}
+
+/// Periodic background watcher scanner
+pub async fn scan_watched_folders_internal(app: &AppHandle) -> Result<usize, AppError> {
+    let state = app.state::<AppState>();
+
+    // Guard: master key & tenant must be confirmed
+    if state.master_key.lock().await.is_none() {
+        return Ok(0);
+    }
+    let cfg = state.config.lock().await.clone();
+    let tenant_id_str = match &cfg.tenant_id {
+        Some(t) => t.clone(),
+        None => return Ok(0),
+    };
+    let tenant_id = match Uuid::parse_str(&tenant_id_str) {
+        Ok(u) => u,
+        Err(_) => return Ok(0),
+    };
+    if cfg.master_key_tenant_id.as_deref() != Some(tenant_id_str.as_str()) {
+        return Ok(0);
+    }
+
+    let watched_folders = cfg.watched_folders.clone();
+    if watched_folders.is_empty() {
+        return Ok(0);
+    }
+
+    let master_key = match *state.master_key.lock().await {
+        Some(k) => k,
+        None => return Ok(0),
+    };
+
+    const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "mov", "avi", "wmv", "webm", "m4v"];
+    let mut total_queued = 0;
+
+    for wf in watched_folders {
+        if !wf.enabled {
+            continue;
+        }
+
+        let folder = std::path::Path::new(&wf.path);
+        if !folder.exists() || !folder.is_dir() {
+            continue;
+        }
+
+        let read_dir = match std::fs::read_dir(folder) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+
+        let output_dir = folder.join("encrypted_videos");
+        let _ = std::fs::create_dir_all(&output_dir);
+
+        let video_paths: Vec<std::path::PathBuf> = read_dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                if !p.is_file() {
+                    return false;
+                }
+                let file_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if file_name.starts_with('.') || file_name.starts_with('~') {
+                    return false;
+                }
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| VIDEO_EXTS.contains(&e.to_lowercase().as_str()))
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        for video_path in video_paths {
+            let path_str = video_path.to_string_lossy().to_string();
+
+            let title = video_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video")
+                .to_string();
+
+            let output_path = output_dir.join(format!("{}.svf", title));
+            let alt_output_path = output_dir.join(format!("{}_1080p.svf", title));
+
+            // Deduplication: skip if already encrypted
+            if output_path.exists() {
+                if let Ok(meta) = std::fs::metadata(&output_path) {
+                    if meta.len() > 1024 {
+                        continue;
+                    }
+                }
+            }
+            if alt_output_path.exists() {
+                if let Ok(meta) = std::fs::metadata(&alt_output_path) {
+                    if meta.len() > 1024 {
+                        continue;
+                    }
+                }
+            }
+
+            // Skip if currently in job queue
+            let active_jobs = state.jobs.list();
+            if active_jobs.iter().any(|j| {
+                j.input_path == path_str && (j.status == "queued" || j.status == "running")
+            }) {
+                continue;
+            }
+
+            // Stability check: file must be readable
+            if std::fs::File::open(&video_path).is_err() {
+                continue;
+            }
+
+            if let Err(_) = mp4_probe::validate_video_file(&path_str) {
+                continue;
+            }
+
+            let meta = mp4_probe::probe(&path_str)
+                .unwrap_or_else(|_| mp4_probe::VideoMeta::unknown());
+            let quality_label = meta.quality_label.clone();
+            let video_id = Uuid::new_v4();
+
+            let mut job = JobInfo::new_queued(
+                title.clone(),
+                path_str.clone(),
+                quality_label.clone(),
+                video_id,
+            );
+            job.batch_id = Some(format!("watch-{}", wf.id));
+            job.batch_name = Some(wf.batch_name.clone());
+            job.output_path = Some(output_path.to_string_lossy().to_string());
+
+            let job = state.jobs.add(job);
+            jobs::emit_update(app, &job);
+
+            spawn_pipeline_task(
+                app.clone(),
+                state.api.clone(),
+                state.jobs.clone(),
+                state.job_semaphore.clone(),
+                job.clone(),
+                output_path,
+                meta,
+                video_id,
+                tenant_id,
+                master_key,
+                quality_label,
+            );
+
+            total_queued += 1;
+        }
+    }
+
+    Ok(total_queued)
 }

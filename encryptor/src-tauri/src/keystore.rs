@@ -1,3 +1,22 @@
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchedFolderConfig {
+    pub id: String,
+    pub path: String,
+    pub batch_name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_create_course: bool,
+    #[serde(default)]
+    pub last_scanned_at: Option<String>,
+    #[serde(default)]
+    pub last_status: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 // keystore.rs — OS keychain integration for the tenant master key.
 //
 // Storage rules:
@@ -41,6 +60,8 @@ pub struct AppConfig {
     /// Concurrent jobs. Default 1 — most institutes are CPU-/disk-bound on
     /// a single video at a time anyway, since we're not transcoding.
     pub max_concurrent_jobs: u32,
+    #[serde(default)]
+    pub watched_folders: Vec<WatchedFolderConfig>,
 }
 
 impl AppConfig {
@@ -57,6 +78,7 @@ impl AppConfig {
             master_key_tenant_id: None,
             output_dir: None,
             max_concurrent_jobs: 1,
+            watched_folders: Vec::new(),
         }
     }
 }

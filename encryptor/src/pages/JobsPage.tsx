@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { tauri } from "@/lib/tauri";
+import { tauri, WatchedFolderConfig } from "@/lib/tauri";
 import { JobInfo } from "@/lib/types";
 import { apiGet, apiPost } from "@/lib/rest";
 import { Course } from "@/lib/admin-types";
@@ -23,6 +23,16 @@ function VideoIcon({ className = "w-4 h-4" }: { className?: string }) {
   );
 }
 
+// Eye / Watcher icon SVG
+function EyeIcon({ className = "w-4 h-4" }: { className?: string }) {
+  return (
+    <svg className={className} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+    </svg>
+  );
+}
+
 // Chevron icon SVG
 function ChevronIcon({ className = "w-4 h-4", open = false }: { className?: string; open?: boolean }) {
   return (
@@ -41,7 +51,12 @@ interface BatchCourseInfo {
 
 export default function JobsPage() {
   const [jobs, setJobs] = useState<JobInfo[]>([]);
-  const [mode, setMode] = useState<"single" | "folder">("single");
+  const [mode, setMode] = useState<"single" | "folder" | "watch">("single");
+  const [watchedFolders, setWatchedFolders] = useState<WatchedFolderConfig[]>([]);
+  const [newWatchPath, setNewWatchPath] = useState<string | null>(null);
+  const [newWatchName, setNewWatchName] = useState("");
+  const [scanningWatched, setScanningWatched] = useState(false);
+  const [watchMessage, setWatchMessage] = useState("");
 
   // Single-file state
   const [pickedFile, setPickedFile] = useState<string | null>(null);
@@ -101,8 +116,84 @@ export default function JobsPage() {
   useEffect(() => {
     loadJobs();
     const interval = setInterval(loadJobs, 2000);
+    tauri.getWatchedFolders().then(setWatchedFolders).catch(console.error);
     return () => clearInterval(interval);
   }, [loadJobs]);
+
+  const refreshWatchedFolders = useCallback(async () => {
+    try {
+      const list = await tauri.getWatchedFolders();
+      setWatchedFolders(list);
+    } catch (e) {
+      console.error(e);
+    }
+  }, []);
+
+  const pickWatchFolder = async () => {
+    try {
+      const selected = await openDialog({ directory: true, multiple: false });
+      if (typeof selected === "string") {
+        setNewWatchPath(selected);
+        if (!newWatchName) {
+          const folderName = selected.replace(/\\/g, "/").split("/").pop() || "";
+          setNewWatchName(folderName);
+        }
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const addWatchFolderSubmit = async () => {
+    if (!newWatchPath) return;
+    setWatchMessage("");
+    try {
+      await tauri.addWatchedFolder(newWatchPath, newWatchName || "Batch", true);
+      setNewWatchPath(null);
+      setNewWatchName("");
+      setWatchMessage("Watched folder added! Videos dropped here will be auto-encrypted.");
+      await refreshWatchedFolders();
+    } catch (e) {
+      setWatchMessage(e instanceof Error ? e.message : "Failed to add watched folder");
+    }
+  };
+
+  const toggleWatcher = async (id: string, currentEnabled: boolean) => {
+    try {
+      await tauri.toggleWatchedFolder(id, !currentEnabled);
+      await refreshWatchedFolders();
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const removeWatcher = async (id: string) => {
+    if (!confirm("Stop watching this folder?")) return;
+    try {
+      await tauri.removeWatchedFolder(id);
+      await refreshWatchedFolders();
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const scanWatchedNow = async () => {
+    setScanningWatched(true);
+    setWatchMessage("");
+    try {
+      const queuedCount = await tauri.scanWatchedFoldersNow();
+      setWatchMessage(
+        queuedCount > 0
+          ? `Scan complete: queued ${queuedCount} new video(s) for encryption!`
+          : "Scan complete: all videos are already encrypted. No new files found."
+      );
+      await loadJobs();
+    } catch (e) {
+      setWatchMessage(e instanceof Error ? e.message : "Scan failed");
+    } finally {
+      setScanningWatched(false);
+    }
+  };
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -286,13 +377,16 @@ export default function JobsPage() {
       const courseMsg = batch.autoCreateCourse && targetCourseId
         ? ` Course "${batchName}" linked.`
         : "";
+      const msg = result.queued > 0
+        ? `Queued ${result.queued} video(s) from "${batchName}".${result.skipped > 0 ? ` (${result.skipped} already-encrypted/invalid files skipped).` : ""}${courseMsg}`
+        : `All ${result.skipped} video(s) in "${batchName}" are already encrypted in encrypted_videos/. No new videos to encrypt.${courseMsg}`;
       setBatch({
         folderPath: null,
         batchName: "",
         autoCreateCourse: true,
         submitting: false,
         error: "",
-        successMessage: `Queued ${result.queued} video(s) from "${batchName}".${result.skipped > 0 ? ` (${result.skipped} non-video files skipped)` : ""}${courseMsg}`,
+        successMessage: msg,
       });
     } catch (e) {
       setBatch((b) => ({
@@ -350,6 +444,18 @@ export default function JobsPage() {
           >
             <FolderIcon className="w-3.5 h-3.5" />
             Folder Batch
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode("watch")}
+            className={`flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-semibold transition ${
+              mode === "watch"
+                ? "bg-indigo-600 text-white shadow"
+                : "text-slate-400 hover:text-white"
+            }`}
+          >
+            <EyeIcon className="w-3.5 h-3.5" />
+            Auto-Watch Folders
           </button>
         </div>
       </div>
@@ -493,6 +599,131 @@ export default function JobsPage() {
             <FolderIcon className="w-3.5 h-3.5" />
             {batch.submitting ? "Queuing videos..." : "Start batch encryption"}
           </button>
+        </div>
+      )}
+
+      {/* Mode C: Auto-Watch Folders */}
+      {mode === "watch" && (
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <EyeIcon className="w-4 h-4 text-indigo-400" />
+                Auto-Watch Folders (Zero-Click Encryption)
+              </h2>
+              <p className="text-xs text-slate-400 mt-1">
+                Monitors local or Google Drive synced folders. Dropping new recordings automatically encrypts them into{" "}
+                <code className="text-indigo-300 bg-slate-950 px-1 py-0.5 rounded">encrypted_videos/</code>.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={scanWatchedNow}
+              disabled={scanningWatched}
+              className="flex items-center gap-2 self-start sm:self-auto rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50 transition"
+            >
+              {scanningWatched ? "Scanning..." : "Scan Now"}
+            </button>
+          </div>
+
+          {watchMessage && (
+            <p className="rounded-md border border-indigo-900/60 bg-indigo-950/70 px-3 py-2 text-xs text-indigo-200">
+              {watchMessage}
+            </p>
+          )}
+
+          {/* Add Watched Folder Box */}
+          <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-4 space-y-3">
+            <h3 className="text-xs font-semibold text-slate-300">Add a folder to watch</h3>
+            <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center">
+              <button
+                type="button"
+                onClick={pickWatchFolder}
+                className="flex items-center justify-center gap-2 rounded-lg bg-slate-800 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-700 transition"
+              >
+                <FolderIcon className="w-3.5 h-3.5" />
+                {newWatchPath ? "Change folder..." : "Pick folder..."}
+              </button>
+              <input
+                type="text"
+                value={newWatchName}
+                onChange={(e) => setNewWatchName(e.target.value)}
+                placeholder="Batch / Course Name (e.g. Batch 2026)"
+                className="flex-1 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={addWatchFolderSubmit}
+                disabled={!newWatchPath}
+                className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50 transition"
+              >
+                + Add Watcher
+              </button>
+            </div>
+            {newWatchPath && (
+              <p className="text-[11px] text-slate-400 truncate">
+                Selected: <span className="font-mono text-slate-300">{newWatchPath}</span>
+              </p>
+            )}
+          </div>
+
+          {/* List of Watched Folders */}
+          <div className="space-y-2">
+            <h3 className="text-xs font-semibold text-slate-400">
+              Watched Folders ({watchedFolders.length})
+            </h3>
+            {watchedFolders.length === 0 ? (
+              <p className="rounded-lg border border-slate-800/80 bg-slate-950/40 p-6 text-center text-xs text-slate-500">
+                No folders being watched yet. Pick a folder above to start automatic monitoring.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {watchedFolders.map((wf) => (
+                  <div
+                    key={wf.id}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/80 p-3.5"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-white">{wf.batch_name}</span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            wf.enabled
+                              ? "bg-emerald-950 text-emerald-300 border border-emerald-800"
+                              : "bg-slate-800 text-slate-400"
+                          }`}
+                        >
+                          {wf.enabled ? "Watching" : "Paused"}
+                        </span>
+                      </div>
+                      <p className="font-mono text-[11px] text-slate-400 break-all">{wf.path}</p>
+                    </div>
+
+                    <div className="flex items-center gap-2 self-end sm:self-auto">
+                      <button
+                        type="button"
+                        onClick={() => toggleWatcher(wf.id, wf.enabled)}
+                        className={`rounded px-2.5 py-1 text-xs font-semibold transition border ${
+                          wf.enabled
+                            ? "border-amber-900/60 bg-amber-950/40 text-amber-300 hover:bg-amber-900/60"
+                            : "border-emerald-900/60 bg-emerald-950/40 text-emerald-300 hover:bg-emerald-900/60"
+                        }`}
+                      >
+                        {wf.enabled ? "Pause" : "Resume"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeWatcher(wf.id)}
+                        className="rounded border border-red-900/60 bg-red-950/40 px-2.5 py-1 text-xs font-semibold text-red-300 hover:bg-red-900/60 transition"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
