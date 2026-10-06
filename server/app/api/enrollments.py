@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, Response, UploadFile, status
 from pydantic import BaseModel
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,8 +20,10 @@ from app.core.security import hash_password
 from app.database import get_db
 from app.models.course import Course
 from app.models.enrollment import Enrollment
+from app.models.tenant import Tenant
 from app.models.user import User
 from app.services.audit_service import write_audit
+from app.services.email_service import send_student_license_email
 
 
 router = APIRouter()
@@ -55,6 +57,11 @@ class EnrollmentOut(BaseModel):
     enrolled_at: str
     expires_at: Optional[str]
     is_active: bool
+
+
+class SendLicenseRequest(BaseModel):
+    user_id: str
+    course_id: Optional[str] = None
 
 
 class CSVImportSummary(BaseModel):
@@ -148,6 +155,7 @@ async def create_enrollment(
     body: EnrollmentCreate,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ):
@@ -159,7 +167,7 @@ async def create_enrollment(
         raise HTTPException(status_code=400, detail="Invalid user_id or course_id")
 
     student = await _verify_user_in_tenant(session, uid, user.tenant_id)
-    await _verify_course_in_tenant(session, cid, user.tenant_id)
+    course = await _verify_course_in_tenant(session, cid, user.tenant_id)
 
     enrollment, was_created = await _upsert_enrollment(
         session, uid, cid, user.id, body.expires_at
@@ -169,6 +177,20 @@ async def create_enrollment(
         response.status_code = 200
     await session.commit()
     await session.refresh(enrollment)
+    if student.license_key:
+        tenant = (await session.execute(
+            select(Tenant).where(Tenant.id == user.tenant_id)
+        )).scalar_one_or_none()
+        tenant_name = tenant.name if tenant else "Secure Video Platform"
+        background_tasks.add_task(
+            send_student_license_email,
+            student_email=student.email,
+            license_key=student.license_key,
+            course_name=course.name,
+            tenant_name=tenant_name,
+            sender_email=user.email,
+        )
+
 
     await write_audit(
         session, tenant_id=user.tenant_id, actor_type="tenant_admin",
@@ -186,6 +208,7 @@ async def create_enrollment(
 async def bulk_enroll(
     body: BulkEnrollRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ):
@@ -207,25 +230,42 @@ async def bulk_enroll(
             continue
 
     valid_users = (await session.execute(
-        select(User.id).where(User.id.in_(user_uuids), User.tenant_id == user.tenant_id)
+        select(User).where(User.id.in_(user_uuids), User.tenant_id == user.tenant_id)
     )).scalars().all()
     valid_courses = (await session.execute(
-        select(Course.id).where(
+        select(Course).where(
             Course.id.in_(course_uuids), Course.tenant_id == user.tenant_id
         )
     )).scalars().all()
 
+    tenant = (await session.execute(
+        select(Tenant).where(Tenant.id == user.tenant_id)
+    )).scalar_one_or_none()
+    tenant_name = tenant.name if tenant else "Secure Video Platform"
+
     created = 0
     reactivated = 0
-    for uid in valid_users:
-        for cid in valid_courses:
+    for u in valid_users:
+        enrolled_courses = []
+        for c in valid_courses:
             _e, was_created = await _upsert_enrollment(
-                session, uid, cid, user.id, body.expires_at
+                session, u.id, c.id, user.id, body.expires_at
             )
             if was_created:
                 created += 1
+                enrolled_courses.append(c.name)
             else:
                 reactivated += 1
+        if u.license_key and enrolled_courses:
+            background_tasks.add_task(
+                send_student_license_email,
+                student_email=u.email,
+                license_key=u.license_key,
+                course_name=", ".join(enrolled_courses),
+                tenant_name=tenant_name,
+                sender_email=user.email,
+            )
+
     await session.commit()
 
     await write_audit(
@@ -339,6 +379,7 @@ async def list_course_enrollments(
 async def import_csv(
     file: UploadFile = File(...),
     request: Request = None,
+    background_tasks: BackgroundTasks = BackgroundTasks(),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ):
@@ -381,6 +422,7 @@ async def import_csv(
         enrollments_created=0,
         errors=[],
     )
+    newly_enrolled_map: dict[str, tuple[str, list[str]]] = {}
 
     for row_num, row in enumerate(reader, start=2):  # 1 = header line
         summary.total_rows += 1
@@ -434,8 +476,30 @@ async def import_csv(
             )
             if was_created:
                 summary.enrollments_created += 1
+                cur_key = student.license_key if existing is None else existing.license_key
+                if cur_key:
+                    if email not in newly_enrolled_map:
+                        newly_enrolled_map[email] = (cur_key, [])
+                    newly_enrolled_map[email][1].append(course.name)
 
     await session.commit()
+
+    # Enqueue license key emails for imported enrollments
+    tenant = (await session.execute(
+        select(Tenant).where(Tenant.id == user.tenant_id)
+    )).scalar_one_or_none()
+    tenant_name = tenant.name if tenant else "Secure Video Platform"
+
+    for student_email, (lic_key, courses_list) in newly_enrolled_map.items():
+        if lic_key and courses_list:
+            background_tasks.add_task(
+                send_student_license_email,
+                student_email=student_email,
+                license_key=lic_key,
+                course_name=", ".join(courses_list),
+                tenant_name=tenant_name,
+                sender_email=user.email,
+            )
 
     await write_audit(
         session, tenant_id=user.tenant_id, actor_type="tenant_admin",
@@ -453,6 +517,64 @@ async def import_csv(
     )
     await session.commit()
     return summary
+
+
+@router.post("/send-license")
+async def send_license_email_endpoint(
+    body: SendLicenseRequest,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+):
+    """Manually send or resend student license key email."""
+    _require_admin(user)
+    try:
+        uid = uuid.UUID(body.user_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid user_id")
+
+    student = await _verify_user_in_tenant(session, uid, user.tenant_id)
+    if not student.license_key:
+        raise HTTPException(status_code=400, detail="Student has no license key assigned")
+
+    course_name = "Your Enrolled Courses"
+    if body.course_id:
+        try:
+            cid = uuid.UUID(body.course_id)
+            course = await _verify_course_in_tenant(session, cid, user.tenant_id)
+            course_name = course.name
+        except ValueError:
+            pass
+    else:
+        first_enrollment = (await session.execute(
+            select(Enrollment).where(Enrollment.user_id == uid, Enrollment.is_active.is_(True))
+            .order_by(Enrollment.enrolled_at.desc())
+            .limit(1)
+        )).scalar_one_or_none()
+        if first_enrollment:
+            c = (await session.execute(select(Course).where(Course.id == first_enrollment.course_id))).scalar_one_or_none()
+            if c:
+                course_name = c.name
+
+    tenant = (await session.execute(
+        select(Tenant).where(Tenant.id == user.tenant_id)
+    )).scalar_one_or_none()
+    tenant_name = tenant.name if tenant else "Secure Video Platform"
+
+    background_tasks.add_task(
+        send_student_license_email,
+        student_email=student.email,
+        license_key=student.license_key,
+        course_name=course_name,
+        tenant_name=tenant_name,
+        sender_email=user.email,
+    )
+
+    return {
+        "message": f"License email queued for {student.email}",
+        "email": student.email,
+        "course_name": course_name,
+    }
 
 
 class EnrollmentUpdate(BaseModel):

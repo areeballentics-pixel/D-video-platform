@@ -35,6 +35,17 @@ class Settings(BaseSettings):
     # Example: "https://admin.yourplatform.com,https://app.yourplatform.com"
     ALLOWED_ORIGINS: str = ""
 
+    # ─── Email / SMTP (Req 2) ───
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_TLS: bool = True
+    SMTP_SSL: bool = False
+    SMTP_FROM_EMAIL: str = ""
+    SMTP_FROM_NAME: str = "Secure Video Platform"
+    PLAYER_DOWNLOAD_URL: str = "https://app.allentics.com/download"
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
 

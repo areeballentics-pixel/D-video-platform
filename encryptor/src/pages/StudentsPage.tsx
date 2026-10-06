@@ -324,6 +324,23 @@ function ManageStudentDrawer({
   const [resetPassword, setResetPassword] = useState("");
   const [resetting, setResetting] = useState(false);
   const [resetMsg, setResetMsg] = useState<string | null>(null);
+  const [sendingEmail, setSendingEmail] = useState(false);
+  const [emailMsg, setEmailMsg] = useState<string | null>(null);
+
+  const sendLicenseEmail = async () => {
+    setSendingEmail(true);
+    setEmailMsg(null);
+    try {
+      const res = await apiPost<{ message: string }>("/api/admin/enrollments/send-license", {
+        user_id: student.user_id,
+      });
+      setEmailMsg(res.message || "License email sent successfully!");
+    } catch (err) {
+      setEmailMsg(err instanceof Error ? `Failed: ${err.message}` : "Failed to send email");
+    } finally {
+      setSendingEmail(false);
+    }
+  };
 
   const load = useCallback(async () => {
     try {
@@ -438,6 +455,40 @@ function ManageStudentDrawer({
             {error}
           </p>
         )}
+
+        {/* License Key & Email Delivery */}
+        <section className="mb-5 rounded-2xl border border-indigo-950/60 bg-slate-900/80 p-4">
+          <div className="flex items-center justify-between mb-2">
+            <div>
+              <h3 className="text-sm font-semibold text-white">License Key</h3>
+              <p className="text-xs text-slate-400">Student uses this key to unlock encrypted courses.</p>
+            </div>
+            <button
+              onClick={sendLicenseEmail}
+              disabled={sendingEmail}
+              className="flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white transition shadow"
+            >
+              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
+              </svg>
+              {sendingEmail ? "Sending..." : "Email Key to Student"}
+            </button>
+          </div>
+          <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-indigo-300">
+            <span>{student.license_key}</span>
+            <button
+              onClick={() => navigator.clipboard.writeText(student.license_key)}
+              className="rounded px-2 py-0.5 text-xs font-sans text-slate-400 hover:text-white hover:bg-slate-800"
+            >
+              Copy
+            </button>
+          </div>
+          {emailMsg && (
+            <p className={`mt-2 text-xs rounded p-2 ${emailMsg.includes("Failed") ? "bg-red-950 text-red-300 border border-red-900" : "bg-emerald-950 text-emerald-300 border border-emerald-900"}`}>
+              {emailMsg}
+            </p>
+          )}
+        </section>
 
         {/* Reset password */}
         <section className="mb-5 rounded-2xl border border-slate-800 bg-slate-900 p-4">
