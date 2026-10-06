@@ -761,7 +761,7 @@ fn spawn_pipeline_task(
 ) {
     let job_id = runner_job.id.clone();
 
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let _permit = semaphore.acquire().await.ok();
 
         let started = chrono_now();
@@ -801,7 +801,7 @@ fn spawn_pipeline_task(
             }
 
             let input_clone = actual_input_path.clone();
-            let comp_result = tokio::task::spawn_blocking(move || {
+            let comp_result = tauri::async_runtime::spawn_blocking(move || {
                 crate::compress::compress_video(&input_clone, duration_ms, |pct| {
                     let processed = ((pct as f64 / 100.0) * orig_size as f64) as u64;
                     if let Some(j) = jobs_for_comp.update(&job_id_for_comp, |j| {
@@ -870,7 +870,7 @@ fn spawn_pipeline_task(
         let jobs_for_progress = jobs_reg.clone();
         let job_id_for_progress = job_id.clone();
 
-        let encrypt_result = tokio::task::spawn_blocking(move || {
+        let encrypt_result = tauri::async_runtime::spawn_blocking(move || {
             pipeline::encrypt_to_svf(inputs, |bytes_processed, bytes_total| {
                 if let Some(j) = jobs_for_progress.update(&job_id_for_progress, |j| {
                     j.bytes_processed = bytes_processed;

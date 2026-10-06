@@ -55,7 +55,7 @@ pub fn run() {
 
             // Background auto-watch folder scanner (Req 5)
             let app_for_watcher = app.handle().clone();
-            tokio::spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
                 loop {
                     interval.tick().await;
