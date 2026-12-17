@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { Optimization } from "@/lib/types";
 import { tauri } from "@/lib/tauri";
 import { apiGet, apiPatch } from "@/lib/rest";
 import { useAppStore } from "@/store/appStore";
@@ -61,11 +62,11 @@ function GeneralTab({
   status,
   refresh,
 }: {
-  status: { output_dir: string; max_concurrent_jobs: number };
+  status: { output_dir: string; optimization: Optimization };
   refresh: () => Promise<void>;
 }) {
   const [outputDir, setOutputDir] = useState(status.output_dir);
-  const [maxJobs, setMaxJobs] = useState(status.max_concurrent_jobs);
+  const [optimization, setOptimization] = useState(status.optimization);
   const [saving, setSaving] = useState(false);
   const [forgetting, setForgetting] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -81,7 +82,7 @@ function GeneralTab({
     try {
       await tauri.setSettings({
         output_dir: outputDir,
-        max_concurrent_jobs: maxJobs,
+        optimization,
       });
       await refresh();
       setMsg("Saved.");
@@ -134,20 +135,35 @@ function GeneralTab({
       </section>
 
       <section className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
-        <h2 className="mb-2 text-sm font-semibold">Concurrency</h2>
-        <p className="mb-3 text-xs text-slate-500">
-          How many videos to encrypt at once. Disk I/O is usually the
-          bottleneck, so 1 is fine for most machines; raise this only if your
-          disk is unusually fast.
+        <h2 className="mb-2 text-sm font-semibold">Local video processing</h2>
+        <p className="mb-4 text-xs text-slate-400">
+          Applies to new single, batch and watched-folder jobs. Videos run one at a time to keep your laptop responsive.
         </p>
-        <input
-          type="number"
-          min={1}
-          max={8}
-          value={maxJobs}
-          onChange={(e) => setMaxJobs(parseInt(e.target.value, 10) || 1)}
-          className="w-24 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
-        />
+        <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+          {(["Automatic", "Eco", "Balanced", "Performance"] as const).map((profile, i) => (
+            <button type="button" key={profile} aria-pressed={optimization.mode === profile}
+              className={optimization.mode === profile
+                ? "rounded-lg border border-indigo-400 bg-indigo-950 p-3 text-left text-indigo-100"
+                : "rounded-lg border border-slate-700 bg-slate-950 p-3 text-left text-slate-300"}
+              onClick={() => setOptimization({ ...optimization, mode: profile })}>
+              <span className="block text-sm font-medium">{profile}</span>
+              <span className="mt-1 block text-xs opacity-80">
+                {["Adapts to RAM, CPU and power", "For multitasking and battery", "For everyday work", "Uses more CPU when available"][i]}
+              </span>
+            </button>
+          ))}
+        </div>
+        <label className="mt-4 flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={!optimization.cpu_only}
+            onChange={e => setOptimization({ ...optimization, cpu_only: !e.target.checked })} />
+          Use hardware encoding when available, with CPU fallback
+        </label>
+        <label className="mt-3 flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={optimization.limit_1080p}
+            onChange={e => setOptimization({ ...optimization, limit_1080p: e.target.checked })} />
+          Fit larger videos within 1920 × 1080 during compression
+        </label>
+        <p className="ml-5 mt-1 text-xs text-slate-400">Leave off to keep the original resolution and fine text.</p>
       </section>
 
       <div className="flex items-center gap-3">

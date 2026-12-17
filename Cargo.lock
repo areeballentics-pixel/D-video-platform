@@ -4352,7 +4352,7 @@ dependencies = [
 
 [[package]]
 name = "svp-encryptor"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "directories",
  "env_logger",
@@ -4378,6 +4378,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -21,8 +21,7 @@ pub struct AppState {
     pub config: Arc<Mutex<AppConfig>>,
     pub master_key: Arc<Mutex<Option<[u8; 32]>>>,
     pub jobs: Arc<JobRegistry>,
-    /// Caps simultaneously-running encryption jobs. Default 1; tunable from
-    /// Settings via `set_max_concurrent_jobs`.
+    /// One shared slot for single, folder and watched jobs.
     pub job_semaphore: Arc<Semaphore>,
 }
 
@@ -46,14 +45,12 @@ impl AppState {
             _ => None,
         };
 
-        let max_jobs = config.max_concurrent_jobs.max(1) as usize;
-
         Ok(Self {
             api: Arc::new(api),
             config: Arc::new(Mutex::new(config)),
             master_key: Arc::new(Mutex::new(master_key)),
             jobs: Arc::new(JobRegistry::new()),
-            job_semaphore: Arc::new(Semaphore::new(max_jobs)),
+            job_semaphore: Arc::new(Semaphore::new(1)),
         })
     }
 }

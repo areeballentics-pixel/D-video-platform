@@ -50,6 +50,11 @@ pub struct JobInfo {
     /// True when the user has clicked "Cancel" — the runner checks this
     /// between chunks and aborts cleanly.
     pub cancel_requested: bool,
+    pub paused: bool,
+    pub interactive: bool,
+    pub eta_seconds: Option<u64>,
+    pub estimate: Option<u64>,
+    pub optimization: crate::compress::Options,
     /// Set when this job belongs to a folder batch. None for single-file jobs.
     pub batch_id: Option<String>,
     /// Human-readable batch name (= the folder name). None for single-file jobs.
@@ -85,6 +90,11 @@ impl JobInfo {
             needs_download_urls_for: Vec::new(),
             download_urls: BTreeMap::new(),
             cancel_requested: false,
+            paused: false,
+            interactive: false,
+            eta_seconds: None,
+            estimate: None,
+            optimization: Default::default(),
             batch_id: None,
             batch_name: None,
             stage: None,
@@ -138,7 +148,26 @@ impl JobRegistry {
     }
 
     pub fn request_cancel(&self, id: &str) -> bool {
-        self.update(id, |j| j.cancel_requested = true).is_some()
+        self.update(id, |j| {
+            if j.status == status::QUEUED {
+                j.status = status::CANCELLED.into();
+                j.cancel_requested = true;
+            } else if j.interactive {
+                j.cancel_requested = true;
+                j.paused = false;
+            }
+        }).is_some()
+    }
+
+    pub fn action(&self, id: &str) -> crate::compress::Action {
+        use crate::compress::Action;
+        let jobs = self.jobs.lock().expect("jobs poisoned");
+        match jobs.iter().find(|job| job.id == id) {
+            Some(j) if j.cancel_requested => Action::Cancel,
+            Some(j) if j.paused => Action::Pause,
+            Some(_) => Action::Run,
+            None => Action::Cancel,
+        }
     }
 }
 

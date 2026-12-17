@@ -69,7 +69,7 @@ pub struct EncryptJobResult {
 ///
 /// `progress` is called with `(bytes_read, total_bytes)` periodically so the
 /// caller can emit Tauri events to the React UI.
-pub fn encrypt_to_svf<F: FnMut(u64, u64)>(
+pub fn encrypt_to_svf<F: FnMut(u64, u64) -> Result<(), AppError>>(
     job: EncryptJobInputs,
     mut progress: F,
 ) -> Result<EncryptJobResult, AppError> {
@@ -159,7 +159,7 @@ pub fn encrypt_to_svf<F: FnMut(u64, u64)>(
 
         // Emit progress at most every 4 MiB to avoid IPC chatter.
         if total_read - last_progress_emit >= 4 * 1024 * 1024 || total_read == original_size {
-            progress(total_read, original_size);
+            progress(total_read, original_size)?;
             last_progress_emit = total_read;
         }
     }
@@ -177,9 +177,9 @@ pub fn encrypt_to_svf<F: FnMut(u64, u64)>(
         }
     })?;
 
-    // Final stat for file size + a final progress tick.
+    // The output is now complete and visible under its final name.
     let svf_file_size = std::fs::metadata(&job.output_path)?.len();
-    progress(original_size, original_size);
+
 
     Ok(EncryptJobResult {
         video_id: job.video_id,
@@ -264,9 +264,13 @@ mod tests {
             quality_label: meta.quality_label.clone(),
             meta: meta.clone(),
         };
-        let result = encrypt_to_svf(job(), |_, _| {}).expect("encryption must succeed");
+        let cancelled = encrypt_to_svf(job(), |_, _| Err(AppError::Job("cancelled".into())));
+        assert!(cancelled.is_err());
+        assert!(!output_path.exists());
+        assert_eq!(std::fs::read_dir(&tmpdir).unwrap().count(), 1);
+        let result = encrypt_to_svf(job(), |_, _| Ok(())).expect("encryption must succeed");
         let saved = std::fs::read(&output_path).unwrap();
-        let duplicate = encrypt_to_svf(job(), |_, _| {}).unwrap_err();
+        let duplicate = encrypt_to_svf(job(), |_, _| Ok(())).unwrap_err();
         assert!(duplicate.to_string().contains("already exists"));
         assert_eq!(std::fs::read(&output_path).unwrap(), saved);
 

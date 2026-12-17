@@ -39,7 +39,7 @@ pub struct AppStatus {
     pub tenant_id: Option<String>,
     pub tenant_name: Option<String>,
     pub output_dir: String,
-    pub max_concurrent_jobs: u32,
+    pub optimization: crate::compress::Options,
 }
 
 
@@ -82,7 +82,7 @@ pub async fn get_status(state: State<'_, AppState>) -> Result<AppStatus, AppErro
         tenant_id: cfg.tenant_id,
         tenant_name: cfg.tenant_name,
         output_dir: cfg.output_dir.unwrap_or_else(default_output_dir),
-        max_concurrent_jobs: cfg.max_concurrent_jobs,
+        optimization: cfg.optimization,
     })
 }
 
@@ -339,6 +339,7 @@ pub async fn start_encryption_job(
         quality_label.clone(),
         video_id,
     );
+    job.optimization = cfg.optimization;
     job.output_path = Some(output_path.to_string_lossy().to_string());
     let job = state.jobs.add(job);
     jobs::emit_update(&app, &job);
@@ -367,9 +368,12 @@ pub async fn start_encryption_job(
 
 fn fail_job(reg: &Arc<jobs::JobRegistry>, app: &AppHandle, job_id: &str, err: String) {
     if let Some(j) = reg.update(job_id, |j| {
-        j.status = status::FAILED.to_string();
+        j.status = if j.cancel_requested { status::CANCELLED } else { status::FAILED }.to_string();
+        j.paused = false;
+        j.interactive = false;
+        j.eta_seconds = None;
         j.finished_at = Some(chrono_now());
-        j.error_message = Some(err);
+        j.error_message = (!j.cancel_requested).then_some(err);
         j.stage = None;
     }) {
         jobs::emit_update(app, &j);
@@ -392,13 +396,18 @@ fn chrono_now() -> String {
 #[derive(Debug, serde::Serialize)]
 pub struct FfmpegStatus {
     pub available: bool,
+    pub machine: crate::performance::Machine,
+    pub automatic: crate::performance::Mode,
     pub path: Option<String>,
 }
 
 #[tauri::command]
 pub fn check_ffmpeg_status() -> FfmpegStatus {
     let p = crate::compress::find_ffmpeg();
+    let machine = crate::performance::Machine::current();
     FfmpegStatus {
+        machine,
+        automatic: machine.choose(crate::performance::Mode::Automatic),
         available: p.is_some(),
         path: p.map(|pb| pb.to_string_lossy().to_string()),
     }
@@ -410,6 +419,17 @@ pub async fn list_jobs(state: State<'_, AppState>) -> Result<Vec<JobInfo>, AppEr
     Ok(state.jobs.list())
 }
 
+
+#[tauri::command]
+pub async fn pause_job(
+    job_id: String, paused: bool, app: AppHandle, state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let job = state.jobs.update(&job_id, |j| {
+        if j.interactive && !j.cancel_requested { j.paused = paused; }
+    }).ok_or_else(|| AppError::Validation("Job not found".into()))?;
+    jobs::emit_update(&app, &job);
+    Ok(())
+}
 
 #[tauri::command]
 pub async fn cancel_job(
@@ -497,7 +517,7 @@ pub async fn submit_download_urls(
 pub struct SetSettingsInput {
     pub server_url: Option<String>,
     pub output_dir: Option<String>,
-    pub max_concurrent_jobs: Option<u32>,
+    pub optimization: Option<crate::compress::Options>,
 }
 
 
@@ -515,8 +535,8 @@ pub async fn set_settings(
     if let Some(dir) = input.output_dir {
         cfg.output_dir = Some(dir);
     }
-    if let Some(n) = input.max_concurrent_jobs {
-        cfg.max_concurrent_jobs = n.max(1).min(8);
+    if let Some(options) = input.optimization {
+        cfg.optimization = options;
     }
     keystore::save_config(&cfg)?;
     Ok(())
@@ -717,6 +737,7 @@ pub async fn start_folder_batch(
         );
         job.batch_id = Some(batch_id.clone());
         job.batch_name = Some(batch_name.clone());
+        job.optimization = cfg.optimization;
         job.output_path = Some(output_path.to_string_lossy().to_string());
 
         let job = state.jobs.add(job);
@@ -777,6 +798,7 @@ fn spawn_pipeline_task(
                 j.finished_at = Some(started.clone());
             } else {
                 j.status = status::RUNNING.to_string();
+                j.interactive = true;
                 j.started_at = Some(started);
             }
         });
@@ -787,86 +809,67 @@ fn spawn_pipeline_task(
             }
         }
 
-        let mut actual_input_path = PathBuf::from(&runner_job.input_path);
-        let mut temp_compressed_to_cleanup: Option<PathBuf> = None;
-
-        let orig_size = std::fs::metadata(&actual_input_path).map(|m| m.len()).unwrap_or(0);
+        let original = PathBuf::from(&runner_job.input_path);
+        let orig_size = original.metadata().map(|m| m.len()).unwrap_or_default();
+        let mut temporary = None;
         let mut note = None;
-        if compress && orig_size < 5 * 1024 * 1024 {
-            note = Some("Compression skipped for files under 5 MiB.".to_string());
-        } else if compress {
-            if !crate::compress::is_ffmpeg_available() {
-                fail_job(&jobs_reg, &app_handle, &job_id,
-                    "FFmpeg is missing. Reinstall Encryptor or disable compression and retry.".into());
-                return;
-            }
-            let duration_ms = meta.duration_ms;
-
-            let app_for_comp = app_handle.clone();
-            let jobs_for_comp = jobs_reg.clone();
-            let job_id_for_comp = job_id.clone();
-
-            if let Some(j) = jobs_for_comp.update(&job_id_for_comp, |j| {
-                j.stage = Some("Compressing video...".to_string());
+        if compress {
+            let jobs = jobs_reg.clone();
+            let id = job_id.clone();
+            let app = app_handle.clone();
+            let source = original.clone();
+            let metadata = meta.clone();
+            let options = runner_job.optimization;
+            if let Some(j) = jobs.update(&id, |j| {
+                j.stage = Some("Checking video and hardware...".into());
+                j.original_size = orig_size;
                 j.bytes_total = orig_size;
-                j.bytes_processed = 0;
-            }) {
-                jobs::emit_update(&app_for_comp, &j);
-            }
-
-            let input_clone = actual_input_path.clone();
-            let comp_result = tauri::async_runtime::spawn_blocking(move || {
-                crate::compress::compress_video(&input_clone, duration_ms, |pct| {
-                    let processed = ((pct as f64 / 100.0) * orig_size as f64) as u64;
-                    if let Some(j) = jobs_for_comp.update(&job_id_for_comp, |j| {
-                        j.stage = Some(format!("Compressing video ({:.0}%)...", pct));
-                        j.bytes_processed = processed;
-                    }) {
-                        jobs::emit_update(&app_for_comp, &j);
-                    }
-                })
+            }) { jobs::emit_update(&app, &j); }
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                crate::compress::compress_video(&source, &metadata, options,
+                    || jobs.action(&id), |progress| {
+                        if let Some(j) = jobs.update(&id, |j| {
+                            j.stage = Some(progress.stage);
+                            j.eta_seconds = progress.eta;
+                            j.estimate = progress.estimate;
+                            j.bytes_processed = (orig_size as f64 * progress.percent as f64 / 100.) as u64;
+                        }) { jobs::emit_update(&app, &j); }
+                    })
             }).await;
-
-            match comp_result {
-                Ok(Ok(Some(compressed_path))) => {
-                    let comp_size = std::fs::metadata(&compressed_path).map(|m| m.len()).unwrap_or(0);
-                    let ratio = if orig_size > 0 {
-                        (1.0 - (comp_size as f64 / orig_size as f64)) * 100.0
-                    } else {
-                        0.0
-                    };
-                    log::info!(
-                        "Video compression successful! Reduced size from {} to {} bytes ({:.1}% saved)",
-                        orig_size, comp_size, ratio
-                    );
-                    actual_input_path = compressed_path.clone();
-                    temp_compressed_to_cleanup = Some(compressed_path);
+            match result.map_err(|e| e.to_string()).and_then(|outcome| outcome) {
+                Ok(outcome) => {
+                    temporary = outcome.path;
+                    note = Some(outcome.note);
                 }
-                Ok(Ok(None)) => {
-                    note = Some("Compression did not reduce the size. Encrypting the original video.".to_string());
-                }
-                Ok(Err(e)) => {
-                    fail_job(&jobs_reg, &app_handle, &job_id, format!("Compression failed: {e}. Retry or disable compression."));
-                    return;
-                }
-                Err(e) => {
-                    fail_job(&jobs_reg, &app_handle, &job_id, format!("Compression interrupted: {e}"));
+                Err(message) => {
+                    fail_job(&jobs_reg, &app_handle, &job_id, format!("Compression stopped: {message}"));
                     return;
                 }
             }
         }
-
-        let final_meta = if temp_compressed_to_cleanup.is_some() {
-            mp4_probe::probe(&actual_input_path).unwrap_or_else(|_| meta.clone())
+        let actual_input_path = temporary.as_ref().map(|path| path.to_path_buf()).unwrap_or(original);
+        let final_meta = if temporary.is_some() {
+            mp4_probe::probe(&actual_input_path).unwrap_or(meta)
+        } else { meta };
+        let quality_label = if temporary.is_some() && runner_job.optimization.limit_1080p {
+            final_meta.quality_label.clone()
         } else {
-            meta.clone()
+            quality_label
         };
-
-        let final_size = std::fs::metadata(&actual_input_path).map(|m| m.len()).unwrap_or(0);
+        let final_size = actual_input_path.metadata().map(|m| m.len()).unwrap_or_default();
+        if let Some(directory) = output_path.parent() {
+            if let Err(err) = crate::performance::check_space(directory, final_size.saturating_mul(2)) {
+                fail_job(&jobs_reg, &app_handle, &job_id, err);
+                return;
+            }
+        }
         if let Some(j) = jobs_reg.update(&job_id, |j| {
-            j.stage = Some("Encrypting AES-256...".to_string());
+            j.stage = Some("Encrypting AES-256...".into());
+            j.quality_label = quality_label.clone();
             j.original_size = orig_size;
             j.compression_note = note;
+            j.eta_seconds = None;
+            j.estimate = None;
             j.bytes_total = final_size;
             j.bytes_processed = 0;
         }) {
@@ -889,20 +892,44 @@ fn spawn_pipeline_task(
         let job_id_for_progress = job_id.clone();
 
         let encrypt_result = tauri::async_runtime::spawn_blocking(move || {
+            #[cfg(windows)]
+            let _background = crate::performance::windows::Background::enter();
+            let _cleanup = temporary;
+            let mut started = std::time::Instant::now();
+            let mut emit = started;
             pipeline::encrypt_to_svf(inputs, |bytes_processed, bytes_total| {
-                if let Some(j) = jobs_for_progress.update(&job_id_for_progress, |j| {
-                    j.bytes_processed = bytes_processed;
-                    j.bytes_total = bytes_total;
-                }) {
-                    jobs::emit_update(&app_for_progress, &j);
+                use crate::compress::Action;
+                let jobs = &jobs_for_progress;
+                let id = &job_id_for_progress;
+                while jobs.action(id) == Action::Pause {
+                    let pause = std::time::Instant::now();
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    started += pause.elapsed();
                 }
+                if jobs.action(id) == Action::Cancel { return Err(jobs::cancelled_error(id)); }
+                let done = bytes_processed == bytes_total;
+                if done || emit.elapsed().as_millis() >= 250 {
+                    emit = std::time::Instant::now();
+                    if let Some(j) = jobs.update(id, |j| {
+                        j.bytes_processed = bytes_processed;
+                        j.bytes_total = bytes_total;
+                        if done {
+                            j.interactive = false;
+                            j.paused = false;
+                            j.eta_seconds = None;
+                            j.stage = Some("Finalizing encrypted file...".into());
+                        } else if bytes_processed > 0 {
+                            j.eta_seconds = Some((started.elapsed().as_secs_f64() *
+                                bytes_total.saturating_sub(bytes_processed) as f64 / bytes_processed as f64).ceil() as u64);
+                        }
+                    }) {
+                        if j.cancel_requested { return Err(jobs::cancelled_error(id)); }
+                        jobs::emit_update(&app_for_progress, &j);
+                    }
+                }
+                Ok(())
             })
-        })
-        .await;
-
-        if let Some(tmp) = temp_compressed_to_cleanup {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        }).await;
 
         let res = match encrypt_result {
             Ok(Ok(r)) => r,
@@ -1190,6 +1217,7 @@ pub async fn scan_watched_folders_internal(app: &AppHandle) -> Result<usize, App
             );
             job.batch_id = Some(format!("watch-{}", wf.id));
             job.batch_name = Some(wf.batch_name.clone());
+            job.optimization = cfg.optimization;
             job.output_path = Some(output_path.to_string_lossy().to_string());
 
             let job = state.jobs.add(job);

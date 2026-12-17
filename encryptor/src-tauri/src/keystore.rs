@@ -59,9 +59,8 @@ pub struct AppConfig {
     /// Where the encryptor writes finished .svf files. Defaults to
     /// "<documents>/SVP Encryptor/output". Institute admin can override.
     pub output_dir: Option<String>,
-    /// Concurrent jobs. Default 1 — most institutes are CPU-/disk-bound on
-    /// a single video at a time anyway, since we're not transcoding.
-    pub max_concurrent_jobs: u32,
+    #[serde(default)]
+    pub optimization: crate::compress::Options,
     #[serde(default)]
     pub watched_folders: Vec<WatchedFolderConfig>,
 }
@@ -79,7 +78,7 @@ impl AppConfig {
             tenant_name: None,
             master_key_tenant_id: None,
             output_dir: None,
-            max_concurrent_jobs: 1,
+            optimization: Default::default(),
             watched_folders: Vec::new(),
         }
     }
@@ -103,9 +102,6 @@ pub fn load_config() -> AppConfig {
     let mut cfg: AppConfig = serde_json::from_str(&text).unwrap_or_default();
     if cfg.server_url.is_empty() {
         cfg.server_url = AppConfig::defaults().server_url;
-    }
-    if cfg.max_concurrent_jobs == 0 {
-        cfg.max_concurrent_jobs = 1;
     }
     cfg
 }

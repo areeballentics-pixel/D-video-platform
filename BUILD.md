@@ -91,7 +91,7 @@ docker push <your-registry>/svp-api:latest
 ### Encryptor (Windows)
 
 The Windows installer ships an unmodified, private copy of Gyan's FFmpeg
-8.1.1 full build for x64. Keep the extracted package layout, including
+8.1.1 essentials build for x64. Keep the extracted package layout, including
 `LICENSE` and `README.txt` in the parent of `bin`. The staging script checks
 the executable's SHA-256. Set `SVP_FFMPEG_EXE` to its full path if the first
 FFmpeg on the build machine's PATH is a different version. End users do
@@ -108,6 +108,35 @@ npm install
 npm run tauri -- build --bundles nsis --ci
 # Output: ../target/release/bundle/nsis/
 ```
+
+For a clean Windows checkout, run `node stage-ffmpeg.mjs` from `encryptor/`
+before running Cargo directly. The Tauri production build runs this step
+automatically. The pinned [Essentials archive](https://github.com/GyanD/codexffmpeg/releases/download/8.1.1/ffmpeg-8.1.1-essentials_build.zip)
+has SHA-256 `6f58ce889f59c311410f7d2b18895b33c03456463486f3b1ebc93d97a0f54541`.
+
+### Encryptor local processing checks
+
+From the repository root, set `SVP_TEST_VIDEO` to an absolute path to a
+compressible H.264/AAC MP4 over 5 MiB. Use a short sample for the round trip.
+
+```powershell
+$env:PATH = (Resolve-Path encryptor/src-tauri/vendor/ffmpeg).Path + ';' + $env:PATH
+$env:SVP_TEST_VIDEO = (Resolve-Path test-videos/sample.mp4).Path
+cargo test --locked -p svp-encryptor --lib -- --include-ignored --test-threads=1 --nocapture
+```
+
+The optional media test checks pause, cancellation, automatic cleanup,
+encryption, decryption and decoding. Set one test variable at a time to
+`1` and unset it afterwards. `SVP_TEST_CPU` forces software encoding.
+`SVP_TEST_FALLBACK` simulates an unavailable hardware encoder.
+`SVP_TEST_RESIZE` exercises the resolution limit with a larger input.
+`SVP_TEST_SKIP` expects an already optimized clip at least three minutes long.
+
+Automatic mode rechecks memory, logical CPU count and power at job start.
+Windows uses a background worker for encryption. The encoder samples load
+every five seconds and reduces its CPU budget under pressure when Windows
+permits job limits. The 60% savings target is approximate. Long compatible
+videos use two samples, and shorter ones use a fixed quality setting.
 
 ### Encryptor (macOS universal)
 

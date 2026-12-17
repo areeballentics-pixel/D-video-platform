@@ -55,6 +55,7 @@ export const tauri = {
         compress,
       },
     }),
+  pauseJob: (jobId: string, paused: boolean) => invoke<void>("pause_job", { jobId, paused }),
   cancelJob: (jobId: string) => invoke<void>("cancel_job", { jobId }),
   startFolderBatch: (folderPath: string, batchName?: string, compress: boolean = true) =>
     invoke<{ batch_id: string; batch_name: string; queued: number; skipped: number; jobs: JobInfo[] }>("start_folder_batch", {
@@ -72,7 +73,7 @@ export const tauri = {
   scanWatchedFoldersNow: () =>
     invoke<number>("scan_watched_folders_now"),
   checkFfmpegStatus: () =>
-    invoke<{ available: boolean; path: string | null }>("check_ffmpeg_status"),
+    invoke<{ available: boolean; path: string | null; automatic: string; machine: {cores: number; ram_mb: number; free_mb: number; battery: boolean} }>("check_ffmpeg_status"),
   submitDownloadUrls: (jobId: string, urls: Record<string, string>) =>
     invoke<JobInfo>("submit_download_urls", { input: { job_id: jobId, urls } }),
 
@@ -80,7 +81,7 @@ export const tauri = {
   setSettings: (settings: {
     server_url?: string;
     output_dir?: string;
-    max_concurrent_jobs?: number;
+    optimization?: AppStatus["optimization"];
   }) => invoke<void>("set_settings", { input: settings }),
 
   // ── Events ──

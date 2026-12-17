@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { tauri, WatchedFolderConfig } from "@/lib/tauri";
+import { useAppStore } from "@/store/appStore";
 import { JobInfo } from "@/lib/types";
 import { apiGet, apiPost } from "@/lib/rest";
 import { Course } from "@/lib/admin-types";
@@ -66,7 +67,8 @@ export default function JobsPage() {
   const [compressSingle, setCompressSingle] = useState(true);
   const [compressBatch, setCompressBatch] = useState(true);
   const [compressWatch, setCompressWatch] = useState(true);
-  const [ffmpegStatus, setFfmpegStatus] = useState<{ available: boolean; path: string | null } | null>(null);
+  const options = useAppStore(s => s.status?.optimization);
+  const [ffmpegStatus, setFfmpegStatus] = useState<Awaited<ReturnType<typeof tauri.checkFfmpegStatus>> | null>(null);
 
   useEffect(() => {
     tauri.checkFfmpegStatus().then(setFfmpegStatus).catch(() => {});
@@ -479,6 +481,21 @@ export default function JobsPage() {
         </div>
       </div>
 
+      {options && ffmpegStatus && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-3 text-xs text-slate-400">
+          <div>
+            <span className="font-semibold text-slate-100">{options.mode}</span>
+            {options.mode === "Automatic" && " · " + ffmpegStatus.automatic}
+            {" · "}{options.cpu_only ? "CPU only" : "Hardware detection on"}
+            {" · "}{options.limit_1080p ? "1080p limit" : "Original resolution"}
+          </div>
+          <span>{ffmpegStatus.machine.cores} logical CPUs
+            {ffmpegStatus.machine.ram_mb > 0 && " · " + (ffmpegStatus.machine.ram_mb / 1024).toFixed(1) + " GB RAM"}
+            {ffmpegStatus.machine.battery && " · On battery"}
+            {" · Change in Settings"}</span>
+        </div>
+      )}
+
       {/* Mode A: Single Video Form */}
       {mode === "single" && (
         <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
@@ -535,7 +552,7 @@ export default function JobsPage() {
               </span>
             </label>
             <p className="mt-1 pl-6 text-[11px] text-slate-500">
-              Optimizes file size with H.264 CRF 26 + AAC 128k to speed up Google Drive syncing and student playback while preserving sharp text and diagrams.
+              Compresses locally using H.264. Savings depend on the original video. Long compatible videos are sampled first.
             </p>
           </div>
 
@@ -645,7 +662,7 @@ export default function JobsPage() {
               </span>
             </label>
             <p className="mt-1 pl-6 text-[11px] text-slate-500">
-              Savings vary by video. Files under 5 MiB and videos that do not shrink are encrypted unchanged.
+              Files under 5 MiB normally skip compression. Compatible videos with little potential savings keep their original quality.
             </p>
           </div>
 
@@ -1009,13 +1026,14 @@ function JobCard({
         </div>
 
         <div className="flex items-center gap-2">
-          {job.stage && (
-            <span className="rounded-full bg-indigo-950/90 border border-indigo-700 px-2 py-0.5 text-[10px] font-semibold text-indigo-300 animate-pulse">
-              {job.stage}
-            </span>
+          {job.paused ? <span className="text-xs text-amber-300">Paused</span> : <StatusBadge status={job.status} />}
+          {job.interactive && !job.cancel_requested && (
+            <button type="button" className="rounded bg-indigo-950 px-2 py-1 text-xs text-indigo-200 hover:bg-indigo-900"
+              onClick={() => void tauri.pauseJob(job.id, !job.paused).catch(console.error)}>
+              {job.paused ? "Resume" : "Pause"}
+            </button>
           )}
-          <StatusBadge status={job.status} />
-          {job.status === "running" && onCancel && (
+          {(job.interactive || job.status === "queued") && onCancel && (
             <button
               type="button"
               onClick={() => onCancel(job.id)}
@@ -1030,9 +1048,13 @@ function JobCard({
       {job.status === "running" && (
         <div className="space-y-1 pt-1">
           <div className="flex justify-between text-xs text-slate-400">
-              <span>{job.stage || "Processing..."}</span>
+            <span>{job.cancel_requested ? "Cancelling..." : job.stage || "Processing..."}</span>
+            {!job.paused && job.eta_seconds != null && job.eta_seconds > 0 && (
+              <span>About {job.eta_seconds < 60 ? job.eta_seconds + "s" : Math.ceil(job.eta_seconds / 60) + " min"} left in stage</span>
+            )}
             <span>
-              {mbProcessed} / {mbTotal} MB
+              {job.estimate ? "Estimated " + (job.estimate / 1048576).toFixed(1) + " MiB" :
+                job.stage?.startsWith("Encrypting") ? mbProcessed + " / " + mbTotal + " MiB" : mbTotal + " MiB"}
             </span>
             <span className="font-semibold">{percent}%</span>
           </div>
@@ -1046,7 +1068,7 @@ function JobCard({
       )}
 
       {job.compression_note && (
-        <p className="text-xs text-amber-300">{job.compression_note}</p>
+        <p className="text-xs text-slate-400">{job.compression_note}</p>
       )}
       {job.status === "live" && job.original_size > 0 && job.svf_file_size != null && (
         <p className="text-xs text-slate-300">

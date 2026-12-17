@@ -7,6 +7,7 @@ pub mod jobs;
 pub mod keystore;
 pub mod mp4_probe;
 pub mod compress;
+mod performance;
 pub mod pipeline;
 pub mod state;
 
@@ -36,6 +37,7 @@ pub fn run() {
             commands::start_encryption_job,
             commands::list_jobs,
             commands::cancel_job,
+            commands::pause_job,
             commands::submit_download_urls,
             commands::set_settings,
             commands::get_app_version,

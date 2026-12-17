@@ -1,6 +1,12 @@
 // Mirrors the Rust types in commands.rs / jobs.rs. Keep in sync manually —
 // the Tauri ecosystem doesn't auto-generate TS bindings without an extra crate.
 
+export interface Optimization {
+  mode: "Automatic" | "Eco" | "Balanced" | "Performance";
+  cpu_only: boolean;
+  limit_1080p: boolean;
+}
+
 export interface AppStatus {
   server_url: string;
   authenticated: boolean;
@@ -11,7 +17,7 @@ export interface AppStatus {
   tenant_id: string | null;
   tenant_name: string | null;
   output_dir: string;
-  max_concurrent_jobs: number;
+  optimization: Optimization;
 }
 
 export interface LoginResult {
@@ -53,6 +59,11 @@ export interface JobInfo {
   needs_download_urls_for: string[];
   download_urls: Record<string, string>;
   cancel_requested: boolean;
+  paused: boolean;
+  interactive: boolean;
+  eta_seconds: number | null;
+  estimate: number | null;
+  optimization: Optimization;
   /** Set for folder-batch jobs; null for single-file jobs. */
   batch_id: string | null;
   /** Human-readable batch name (= folder name). Null for single-file jobs. */

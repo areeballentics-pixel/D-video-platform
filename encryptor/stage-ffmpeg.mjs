@@ -8,8 +8,8 @@ const source = process.env.SVP_FFMPEG_EXE ||
   execFileSync("where.exe", ["ffmpeg.exe"], { encoding: "utf8" }).trim().split(/\r?\n/)[0];
 const hash = createHash("sha256");
 for await (const chunk of createReadStream(source)) hash.update(chunk);
-if (hash.digest("hex") !== "09948d4cdd0650da6ff5a87577469f2a218dc2615ae379f8f734d24c49de0f73") {
-  throw new Error("Set SVP_FFMPEG_EXE to Gyan's ffmpeg 8.1.1 full build (Windows x64).");
+if (hash.digest("hex") !== "228d7a8556258de907fdb55f36850078ebc7680b84ec30d84ea02e99bec1d1eb") {
+  throw new Error("Set SVP_FFMPEG_EXE to Gyan's ffmpeg 8.1.1 essentials build (Windows x64).");
 }
 const dest = "src-tauri/vendor/ffmpeg";
 mkdirSync(dest, { recursive: true });
