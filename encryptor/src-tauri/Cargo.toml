@@ -1,6 +1,6 @@
 [package]
 name = "svp-encryptor"
-version = "0.5.0"
+version = "0.5.2"
 edition = "2021"
 description = "Institute-side video encryption desktop app for the Secure Video Platform"
 
@@ -12,6 +12,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tempfile = "3"
 # ─── Shared crypto + SVF format + device fingerprint ───
 svf-core = { path = "../../crates/svf-core" }
 

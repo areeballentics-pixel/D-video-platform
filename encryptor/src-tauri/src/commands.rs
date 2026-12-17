@@ -320,12 +320,18 @@ pub async fn start_encryption_job(
         _ => Uuid::new_v4(),
     };
 
-    // Output path: {output_dir}/{video_id}_{quality}.svf
+    // Derive the name before compression can change the input path.
     let output_dir = PathBuf::from(
         cfg.output_dir.clone().unwrap_or_else(default_output_dir),
     );
     std::fs::create_dir_all(&output_dir)?;
-    let output_path = output_dir.join(format!("{}_{}.svf", video_id, quality_label));
+    let output_path = pipeline::encrypted_path(&output_dir, input.input_path.as_ref());
+    if output_path.try_exists()? {
+        return Err(AppError::Validation(format!(
+            "{} already exists. Move it or choose another output folder in Settings.",
+            output_path.display()
+        )));
+    }
 
     let mut job = JobInfo::new_queued(
         input.title.clone(),
@@ -337,7 +343,7 @@ pub async fn start_encryption_job(
     let job = state.jobs.add(job);
     jobs::emit_update(&app, &job);
 
-        let compress = input.compress.unwrap_or(true);
+    let compress = input.compress.unwrap_or(true);
     let master_key = *state.master_key.lock().await.as_ref().expect("checked above");
 
     spawn_pipeline_task(
@@ -683,7 +689,7 @@ pub async fn start_folder_batch(
             .unwrap_or("video")
             .to_string();
 
-        let output_path = output_dir.join(format!("{}.svf", title));
+        let output_path = pipeline::encrypted_path(&output_dir, &video_path);
         let alt_output_path = output_dir.join(format!("{}_{}.svf", title, quality_label));
 
         // Smart Deduplication: skip if already encrypted (> 1KB)
@@ -784,16 +790,24 @@ fn spawn_pipeline_task(
         let mut actual_input_path = PathBuf::from(&runner_job.input_path);
         let mut temp_compressed_to_cleanup: Option<PathBuf> = None;
 
-        if compress && crate::compress::is_ffmpeg_available() {
+        let orig_size = std::fs::metadata(&actual_input_path).map(|m| m.len()).unwrap_or(0);
+        let mut note = None;
+        if compress && orig_size < 5 * 1024 * 1024 {
+            note = Some("Compression skipped for files under 5 MiB.".to_string());
+        } else if compress {
+            if !crate::compress::is_ffmpeg_available() {
+                fail_job(&jobs_reg, &app_handle, &job_id,
+                    "FFmpeg is missing. Reinstall Encryptor or disable compression and retry.".into());
+                return;
+            }
             let duration_ms = meta.duration_ms;
-            let orig_size = std::fs::metadata(&actual_input_path).map(|m| m.len()).unwrap_or(0);
 
             let app_for_comp = app_handle.clone();
             let jobs_for_comp = jobs_reg.clone();
             let job_id_for_comp = job_id.clone();
 
             if let Some(j) = jobs_for_comp.update(&job_id_for_comp, |j| {
-                j.stage = Some("Compressing video (~70% smaller)...".to_string());
+                j.stage = Some("Compressing video...".to_string());
                 j.bytes_total = orig_size;
                 j.bytes_processed = 0;
             }) {
@@ -829,13 +843,15 @@ fn spawn_pipeline_task(
                     temp_compressed_to_cleanup = Some(compressed_path);
                 }
                 Ok(Ok(None)) => {
-                    log::info!("Compression skipped or did not reduce size. Using original video.");
+                    note = Some("Compression did not reduce the size. Encrypting the original video.".to_string());
                 }
                 Ok(Err(e)) => {
-                    log::warn!("Compression failed ({}), falling back to original video.", e);
+                    fail_job(&jobs_reg, &app_handle, &job_id, format!("Compression failed: {e}. Retry or disable compression."));
+                    return;
                 }
                 Err(e) => {
-                    log::warn!("Compression task joined with error: {}", e);
+                    fail_job(&jobs_reg, &app_handle, &job_id, format!("Compression interrupted: {e}"));
+                    return;
                 }
             }
         }
@@ -849,6 +865,8 @@ fn spawn_pipeline_task(
         let final_size = std::fs::metadata(&actual_input_path).map(|m| m.len()).unwrap_or(0);
         if let Some(j) = jobs_reg.update(&job_id, |j| {
             j.stage = Some("Encrypting AES-256...".to_string());
+            j.original_size = orig_size;
+            j.compression_note = note;
             j.bytes_total = final_size;
             j.bytes_processed = 0;
         }) {
@@ -1123,7 +1141,7 @@ pub async fn scan_watched_folders_internal(app: &AppHandle) -> Result<usize, App
                 .unwrap_or("video")
                 .to_string();
 
-            let output_path = output_dir.join(format!("{}.svf", title));
+            let output_path = pipeline::encrypted_path(&output_dir, &video_path);
             let alt_output_path = output_dir.join(format!("{}_1080p.svf", title));
 
             // Deduplication: skip if already encrypted

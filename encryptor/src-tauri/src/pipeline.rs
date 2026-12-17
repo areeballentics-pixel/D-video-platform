@@ -9,6 +9,7 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use svf_core::{encrypt_chunk, SecureKey, SvfWriter, SvfWriterParams};
 use uuid::Uuid;
@@ -19,6 +20,11 @@ use crate::mp4_probe::VideoMeta;
 
 pub const CHUNK_SIZE: u32 = 1_048_576; // 1 MiB
 pub const QUALITY_ORIGINAL: u16 = 65535;
+
+/// Use the selected file's name, independent of title, quality and video ID.
+pub fn encrypted_path(directory: &Path, source: &Path) -> PathBuf {
+    directory.join(source.file_name().expect("validated video file")).with_extension("svf")
+}
 
 
 /// Map a string quality label to the u16 stored in the .svf header.
@@ -119,7 +125,15 @@ pub fn encrypt_to_svf<F: FnMut(u64, u64)>(
         title: job.title.clone(),
     };
 
-    let mut writer = SvfWriter::create(&job.output_path, params)?;
+    // Each job needs a unique spool, even when two sources share a basename.
+    // Publish the completed file only if the destination is still available.
+    let directory = job.output_path.parent().unwrap_or_else(|| Path::new("."));
+    let staged = tempfile::Builder::new()
+        .prefix("svp-")
+        .suffix(".tmp")
+        .tempfile_in(directory)?
+        .into_temp_path();
+    let mut writer = SvfWriter::create(&staged, params)?;
 
     // ── Read → encrypt → append, accumulating SHA-256 of plaintext ──
     let mut hasher = Sha256::new();
@@ -155,6 +169,13 @@ pub fn encrypt_to_svf<F: FnMut(u64, u64)>(
     content_hash_arr.copy_from_slice(&content_hash);
 
     writer.finalize(content_hash_arr)?;
+    staged.persist_noclobber(&job.output_path).map_err(|err| {
+        if err.error.kind() == std::io::ErrorKind::AlreadyExists {
+            AppError::Validation(format!("{} already exists. The file was not replaced.", job.output_path.display()))
+        } else {
+            AppError::Io(err.error)
+        }
+    })?;
 
     // Final stat for file size + a final progress tick.
     let svf_file_size = std::fs::metadata(&job.output_path)?.len();
@@ -212,8 +233,9 @@ mod tests {
 
         let tmpdir = std::env::temp_dir().join(format!("svp-pipeline-{}", std::process::id()));
         std::fs::create_dir_all(&tmpdir).unwrap();
-        let input_path = tmpdir.join("plain.bin");
-        let output_path = tmpdir.join("encrypted.svf");
+        let input_path = tmpdir.join("Lesson 01. परिचय.MP4");
+        let output_path = encrypted_path(&tmpdir, &input_path);
+        assert_eq!(output_path, tmpdir.join("Lesson 01. परिचय.svf"));
         {
             let mut f = std::fs::File::create(&input_path).unwrap();
             f.write_all(&plaintext).unwrap();
@@ -232,20 +254,21 @@ mod tests {
             quality_label: "720p".to_string(),
         };
 
-        let result = encrypt_to_svf(
-            EncryptJobInputs {
-                input_path: input_path.clone(),
-                output_path: output_path.clone(),
-                video_id,
-                tenant_id,
-                master_key,
-                title: "pipeline test".to_string(),
-                quality_label: meta.quality_label.clone(),
-                meta: meta.clone(),
-            },
-            |_p, _t| {},
-        )
-        .expect("encryption must succeed");
+        let job = || EncryptJobInputs {
+            input_path: input_path.clone(),
+            output_path: output_path.clone(),
+            video_id,
+            tenant_id,
+            master_key,
+            title: "pipeline test".to_string(),
+            quality_label: meta.quality_label.clone(),
+            meta: meta.clone(),
+        };
+        let result = encrypt_to_svf(job(), |_, _| {}).expect("encryption must succeed");
+        let saved = std::fs::read(&output_path).unwrap();
+        let duplicate = encrypt_to_svf(job(), |_, _| {}).unwrap_err();
+        assert!(duplicate.to_string().contains("already exists"));
+        assert_eq!(std::fs::read(&output_path).unwrap(), saved);
 
         // ── Verify content_hash matches SHA-256 of plaintext ──
         assert_eq!(

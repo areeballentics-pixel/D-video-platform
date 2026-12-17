@@ -3795,7 +3795,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "secure-video-player"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4352,7 +4352,7 @@ dependencies = [
 
 [[package]]
 name = "svp-encryptor"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
  "directories",
  "env_logger",
@@ -4374,6 +4374,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-shell",
  "tauri-plugin-updater",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "uuid",

@@ -58,4 +58,6 @@ export interface JobInfo {
   /** Human-readable batch name (= folder name). Null for single-file jobs. */
   batch_name: string | null;
   stage?: string | null;
+  original_size: number;
+  compression_note: string | null;
 }

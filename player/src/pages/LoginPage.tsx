@@ -86,7 +86,12 @@ export default function LoginPage() {
             </>
           ) : (
             <input
+              key="student-license"
               type="text"
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              aria-label="Student license key"
               placeholder="XXXX-XXXX-XXXX-XXXX"
               value={licenseKey}
               onChange={(e) => setLicenseKey(e.target.value)}
@@ -101,7 +106,7 @@ export default function LoginPage() {
 
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || (mode === "license-key" && !licenseKey.trim())}
             className="w-full rounded-lg bg-[var(--color-primary)] py-3 text-sm font-semibold text-white transition-colors hover:bg-[var(--color-primary-hover)] disabled:opacity-50"
           >
             {loading ? "Signing in..." : "Sign In"}

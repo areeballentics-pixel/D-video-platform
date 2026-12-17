@@ -326,6 +326,7 @@ function ManageStudentDrawer({
   const [resetMsg, setResetMsg] = useState<string | null>(null);
   const [sendingEmail, setSendingEmail] = useState(false);
   const [emailMsg, setEmailMsg] = useState<string | null>(null);
+  const [copyMsg, setCopyMsg] = useState("");
 
   const sendLicenseEmail = async () => {
     setSendingEmail(true);
@@ -475,14 +476,24 @@ function ManageStudentDrawer({
             </button>
           </div>
           <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-indigo-300">
-            <span>{student.license_key}</span>
+            <span className="select-text">{student.license_key || "No license key assigned"}</span>
             <button
-              onClick={() => navigator.clipboard.writeText(student.license_key)}
+              disabled={!student.license_key}
+              onClick={async () => {
+                setCopyMsg("");
+                try {
+                  await navigator.clipboard.writeText(student.license_key);
+                  setCopyMsg("License key copied.");
+                } catch {
+                  setCopyMsg("Copy failed. Select the full key above and press Ctrl+C.");
+                }
+              }}
               className="rounded px-2 py-0.5 text-xs font-sans text-slate-400 hover:text-white hover:bg-slate-800"
             >
               Copy
             </button>
           </div>
+          {copyMsg && <p role="status" className="mt-2 text-xs text-slate-300">{copyMsg}</p>}
           {emailMsg && (
             <p className={`mt-2 text-xs rounded p-2 ${emailMsg.includes("Failed") ? "bg-red-950 text-red-300 border border-red-900" : "bg-emerald-950 text-emerald-300 border border-emerald-900"}`}>
               {emailMsg}

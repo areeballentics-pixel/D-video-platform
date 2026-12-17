@@ -90,12 +90,23 @@ docker push <your-registry>/svp-api:latest
 
 ### Encryptor (Windows)
 
+The Windows installer ships an unmodified, private copy of Gyan's FFmpeg
+8.1.1 full build for x64. Keep the extracted package layout, including
+`LICENSE` and `README.txt` in the parent of `bin`. The staging script checks
+the executable's SHA-256. Set `SVP_FFMPEG_EXE` to its full path if the first
+FFmpeg on the build machine's PATH is a different version. End users do
+not need to install FFmpeg. The installer leaves existing installations alone.
+
+The upstream build notes list the libraries and build options. Include the
+[FFmpeg source revision](https://github.com/FFmpeg/FFmpeg/tree/239f2c733d)
+and the upstream license information with release notes.
+
 ```powershell
 cd encryptor
-$env:SVP_SERVER_URL = "https://api.yourplatform.com"
+$env:SVP_SERVER_URL = "https://api.allentics.com"
 npm install
-npm run tauri build
-# Output: encryptor/src-tauri/target/release/bundle/msi/*.msi
+npm run tauri -- build --bundles nsis --ci
+# Output: ../target/release/bundle/nsis/
 ```
 
 ### Encryptor (macOS universal)

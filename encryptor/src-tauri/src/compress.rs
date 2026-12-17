@@ -1,12 +1,24 @@
 // compress.rs - Video compression before AES encryption
-// Uses ffmpeg with H.264 CRF 26 + AAC 128k to reduce raw/large videos by ~70%
-// while retaining crystal clear 1080p quality for lectures and slides.
+// Size savings depend on the source bitrate and content.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::io::{BufRead, BufReader};
 
 pub fn find_ffmpeg() -> Option<PathBuf> {
+    // The Windows installer owns this private copy. Never change the user's
+    // PATH or replace an existing FFmpeg installation.
+    #[cfg(windows)]
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned)) {
+        let private = dir.join("ffmpeg").join("ffmpeg.exe");
+        if private.is_file() {
+            return Some(private);
+        }
+        // A damaged release installation should not run arbitrary PATH tools.
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+    }
     // 1. Direct invocation test
     let mut check_cmd = Command::new("ffmpeg");
     check_cmd.arg("-version");
@@ -151,13 +163,6 @@ pub fn compress_video<F: FnMut(f32)>(
             if let Some(us_str) = line.strip_prefix("out_time_us=") {
                 if let Ok(us) = us_str.trim().parse::<u64>() {
                     let cur_ms = us / 1000;
-                    if duration_ms > 0 {
-                        let pct = ((cur_ms as f64 / duration_ms as f64) * 100.0).clamp(0.0, 99.0) as f32;
-                        on_progress(pct);
-                    }
-                }
-            } else if let Some(ms_str) = line.strip_prefix("out_time_ms=") {
-                if let Ok(cur_ms) = ms_str.trim().parse::<u64>() {
                     if duration_ms > 0 {
                         let pct = ((cur_ms as f64 / duration_ms as f64) * 100.0).clamp(0.0, 99.0) as f32;
                         on_progress(pct);

@@ -432,8 +432,11 @@ export default function JobsPage() {
           {ffmpegStatus?.available && (
             <div className="flex items-center gap-1.5 rounded-full bg-emerald-950/70 border border-emerald-800 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              <span>70% Compression Ready</span>
+              <span>Compression ready</span>
             </div>
+          )}
+          {ffmpegStatus && !ffmpegStatus.available && (
+            <span className="text-xs text-amber-300">FFmpeg missing. Reinstall or turn off compression.</span>
           )}
           <div className="flex rounded-lg bg-slate-900 p-1 border border-slate-800">
           <button
@@ -513,7 +516,7 @@ export default function JobsPage() {
           </div>
 
           <p className="text-xs text-slate-500">
-            Resolution and quality label are auto-detected from dimensions. The file is encrypted directly without transcoding.
+            The encrypted file keeps the original filename with a .svf extension. Editing the title only changes what students see.
           </p>
 
           <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
@@ -528,7 +531,7 @@ export default function JobsPage() {
                 Compress video before encryption
               </span>
               <span className="rounded bg-indigo-950/80 border border-indigo-700/60 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
-                ~70% size reduction ? crisp 1080p
+                H.264 + AAC
               </span>
             </label>
             <p className="mt-1 pl-6 text-[11px] text-slate-500">
@@ -638,11 +641,11 @@ export default function JobsPage() {
                 Compress all videos before encryption
               </span>
               <span className="rounded bg-indigo-950/80 border border-indigo-700/60 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
-                ~70% size reduction ? faster uploads
+                H.264 + AAC
               </span>
             </label>
             <p className="mt-1 pl-6 text-[11px] text-slate-500">
-              Every video in this folder will be compressed before AES-256 encryption, saving gigabytes of storage and bandwidth.
+              Savings vary by video. Files under 5 MiB and videos that do not shrink are encrypted unchanged.
             </p>
           </div>
 
@@ -725,7 +728,7 @@ export default function JobsPage() {
                 className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
               />
               <span className="text-slate-300">
-                Auto-compress incoming videos before encryption (~70% size reduction)
+                Auto-compress incoming videos before encryption
               </span>
             </label>
             {newWatchPath && (
@@ -1042,6 +1045,15 @@ function JobCard({
         </div>
       )}
 
+      {job.compression_note && (
+        <p className="text-xs text-amber-300">{job.compression_note}</p>
+      )}
+      {job.status === "live" && job.original_size > 0 && job.svf_file_size != null && (
+        <p className="text-xs text-slate-300">
+          Original {(job.original_size / 1048576).toFixed(2)} MiB → Encrypted {(job.svf_file_size / 1048576).toFixed(2)} MiB
+          {" · "}{(100 * Math.max(0, 1 - job.svf_file_size / job.original_size)).toFixed(1)}% saved
+        </p>
+      )}
       {job.status === "live" && job.output_path && (
         <p className="text-xs text-emerald-400">
           Encryption complete - file saved at {job.output_path}

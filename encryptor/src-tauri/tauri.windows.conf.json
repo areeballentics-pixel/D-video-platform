@@ -1,0 +1,12 @@
+{
+  "build": {
+    "beforeBuildCommand": "node stage-ffmpeg.mjs && npm run build"
+  },
+  "bundle": {
+    "resources": {
+      "vendor/ffmpeg/ffmpeg.exe": "ffmpeg/ffmpeg.exe",
+      "vendor/ffmpeg/LICENSE": "ffmpeg/LICENSE",
+      "vendor/ffmpeg/README.txt": "ffmpeg/README.txt"
+    }
+  }
+}

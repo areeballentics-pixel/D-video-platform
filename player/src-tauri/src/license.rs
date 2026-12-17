@@ -139,6 +139,33 @@ pub struct LicenseManager {
     last_online_validation: Option<DateTime<Utc>>,
 }
 
+// Copying via email or chat may introduce invisible characters or typographic
+// dashes. Only repair separators for the generated four-block key format.
+fn clean_student_key(input: &str) -> String {
+    let trimmed = input.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'));
+    let formatted: String = trimmed.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}'))
+        .map(|c| match c {
+            '‐' | '‑' | '–' | '—' | '−' => '-',
+            _ => c,
+        })
+        .collect();
+    if formatted.len() == 19 && formatted.split('-').all(|part| {
+        part.len() == 4 && part.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
+        formatted
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[test]
+fn student_key_copy_cleanup_preserves_custom_credentials() {
+    assert_eq!(clean_student_key(" 0123‑ABCD-\u{200b}4567 -89EF\r\n"), "0123-ABCD-4567-89EF");
+    assert_eq!(clean_student_key("AbCd-1234-5678-9012"), "AbCd-1234-5678-9012");
+    assert_eq!(clean_student_key("  Mixed Case–Key  "), "Mixed Case–Key");
+}
+
 impl LicenseManager {
     /// Create a new LicenseManager.
     ///
@@ -242,6 +269,10 @@ impl LicenseManager {
         fingerprint: &str,
     ) -> Result<(), AppError> {
         let url = format!("{}/api/auth/login-key", self.server_url);
+        let license_key = clean_student_key(license_key);
+        if license_key.is_empty() {
+            return Err(AppError::License("Enter your student license key.".into()));
+        }
 
         let hostname = hostname::get()
             .ok()
@@ -263,7 +294,10 @@ impl LicenseManager {
             .send()
             .await?;
 
-        Self::handle_login_status(&response, "Invalid license key")?;
+        Self::handle_login_status(
+            &response,
+            "The server rejected this key. Copy the full key from Students and check that the student account is active.",
+        )?;
 
         let token_resp: TokenResponse = response.json().await?;
         self.store_tokens(token_resp, fingerprint);
