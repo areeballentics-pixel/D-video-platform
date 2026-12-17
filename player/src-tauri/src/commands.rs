@@ -32,7 +32,7 @@ pub struct AppState {
 }
 
 /// License server URL, baked in at compile time via the `SVP_SERVER_URL`
-/// environment variable. Falls back to the local dev server when unset.
+/// environment variable. Only development builds allow the local fallback.
 ///
 /// For production builds:
 ///   set SVP_SERVER_URL=https://api.yourplatform.com

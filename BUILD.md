@@ -118,7 +118,23 @@ SVP_SERVER_URL=https://api.yourplatform.com cargo tauri build
 
 ### Player (Windows / macOS / Linux)
 
-Same commands as encryptor, but in the `player/` directory.
+Run the Encryptor build commands from `player/` with `SVP_SERVER_URL` set
+in the build shell. The Allentics production API is `https://api.allentics.com`.
+Release builds require an HTTPS origin without a trailing slash. Development
+builds default to `http://127.0.0.1:8000` when the variable is absent.
+
+For the Windows player installer, run from the repository root with the
+updater signing key configured.
+
+```powershell
+Set-Location player
+$env:SVP_SERVER_URL = "https://api.allentics.com"
+Invoke-RestMethod "$env:SVP_SERVER_URL/health" -ErrorAction Stop
+npm run tauri -- build --bundles nsis --ci
+```
+
+Before publishing, verify that the packaged player reaches the production
+login service on a computer without a local API running.
 
 ### Android APK (release)
 
