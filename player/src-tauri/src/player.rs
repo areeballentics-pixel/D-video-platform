@@ -157,6 +157,17 @@ pub fn serve_stream(slot: &PlaybackSlot, request: &Request<Vec<u8>>) -> Response
             .unwrap();
     }
 
+    // Reject navigations and downloads before decrypting any bytes. Some
+    // WebViews omit Fetch Metadata on custom protocols.
+    if let Some(dest) = request.headers().get("sec-fetch-dest") {
+        if dest != "video" {
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Vec::new())
+                .unwrap();
+        }
+    }
+
     if state.original_size == 0 {
         return Response::builder()
             .status(StatusCode::NO_CONTENT)
@@ -392,7 +403,15 @@ mod tests {
 
         // Video A active: A's URL serves A's bytes; B's URL is stale → 404.
         *slot.lock().unwrap() = Some(pb_a.clone());
-        let ra = serve_stream(&slot, &range_req(&info_a.url));
+        let mut request = range_req(&info_a.url);
+        for dest in ["document", "empty"] {
+            request.headers_mut().insert("sec-fetch-dest", dest.parse().unwrap());
+            let denied = serve_stream(&slot, &request);
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            assert!(denied.body().is_empty());
+        }
+        request.headers_mut().insert("sec-fetch-dest", "video".parse().unwrap());
+        let ra = serve_stream(&slot, &request);
         assert_eq!(ra.status(), StatusCode::PARTIAL_CONTENT);
         assert!(
             !ra.body().is_empty() && ra.body().iter().all(|&b| b == 0xAA),

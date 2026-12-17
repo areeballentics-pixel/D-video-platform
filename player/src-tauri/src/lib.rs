@@ -67,8 +67,13 @@ pub fn run() {
             commands::get_student_batches,
         ])
         // ─── App setup (runs once on launch) ───
-        .setup(|_app| {
+        .setup(|app| {
             env_logger::init();
+            // Attach the download policy before the main WebView loads.
+            // Encrypted library transfers and updates use separate Rust APIs.
+            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                .on_download(|_, _| false)
+                .build()?;
             log::info!("SecurePlayer v{} started", env!("CARGO_PKG_VERSION"));
             Ok(())
         })

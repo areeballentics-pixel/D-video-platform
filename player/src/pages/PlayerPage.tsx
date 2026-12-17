@@ -17,6 +17,7 @@ export default function PlayerPage() {
   const [searchParams] = useSearchParams();
   const videoPath = searchParams.get("path") || "";
 
+  const playerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [playbackInfo, setPlaybackInfo] = useState<PlaybackInfo | null>(null);
   const [error, setError] = useState("");
@@ -165,12 +166,11 @@ export default function PlayerPage() {
   }
 
   function handleFullscreen() {
-    const video = videoRef.current;
-    if (!video) return;
     if (document.fullscreenElement) {
       document.exitFullscreen();
     } else {
-      video.requestFullscreen();
+      // Keep the custom controls and watermark in fullscreen.
+      playerRef.current?.requestFullscreen();
     }
   }
 
@@ -207,7 +207,7 @@ export default function PlayerPage() {
   }
 
   return (
-    <div className="flex h-screen flex-col bg-black">
+    <div ref={playerRef} className="flex h-screen flex-col bg-black">
       {/* Top Bar */}
       <div className="flex items-center gap-4 bg-[var(--color-surface)]/80 px-4 py-2 backdrop-blur flex-shrink-0">
         <button
@@ -232,6 +232,10 @@ export default function PlayerPage() {
           <video
             ref={videoRef}
             src={playbackInfo.url}
+            controls={false}
+            controlsList="nodownload"
+            disablePictureInPicture
+            playsInline
             className="h-full w-full object-contain"
             autoPlay
             onClick={handlePlayPause}
