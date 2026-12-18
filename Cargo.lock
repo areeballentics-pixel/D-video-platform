@@ -4352,7 +4352,7 @@ dependencies = [
 
 [[package]]
 name = "svp-encryptor"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "directories",
  "env_logger",

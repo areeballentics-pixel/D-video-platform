@@ -118,7 +118,7 @@ pub struct Progress {
 }
 
 pub struct Outcome {
-    pub path: Option<TempPath>,
+    pub path: TempPath,
     pub note: String,
 }
 
@@ -159,22 +159,12 @@ impl Encoder {
             Self::Cpu => "CPU",
         }
     }
-    fn configure(self, cmd: &mut Command, mode: Mode, threads: &str, adjustment: i32) {
-        let quality = (25 + adjustment).to_string();
-        let crf = (26 + adjustment).to_string();
-        let intra = (22 + adjustment).to_string();
+    fn configure(self, cmd: &mut Command, mode: Mode, threads: &str) {
         match self {
             #[cfg(test)]
             Self::Unavailable => cmd.args(["-c:v", "missing_encoder_for_test"]),
             Self::Intel => cmd.args([
-                "-c:v",
-                "h264_qsv",
-                "-global_quality",
-                &quality,
-                "-preset",
-                "veryfast",
-                "-pix_fmt",
-                "nv12",
+                "-c:v", "h264_qsv", "-preset", "veryfast", "-pix_fmt", "nv12",
             ]),
             Self::Nvidia => cmd.args([
                 "-c:v",
@@ -184,21 +174,18 @@ impl Encoder {
                 "-rc",
                 "vbr",
                 "-cq",
-                &quality,
-                "-b:v",
-                "0",
+                "25",
                 "-pix_fmt",
                 "yuv420p",
             ]),
             Self::Amd => cmd.args([
-                "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", &intra, "-qp_p",
-                &quality, "-pix_fmt", "nv12",
+                "-c:v", "h264_amf", "-quality", "balanced", "-rc", "vbr_peak", "-pix_fmt", "nv12",
             ]),
             Self::Cpu => cmd.args([
                 "-c:v",
                 "libx264",
                 "-crf",
-                &crf,
+                "25",
                 "-preset",
                 mode.preset(),
                 "-threads:v",
@@ -224,7 +211,7 @@ fn detect(bin: &Path) -> Encoder {
                     "-frames:v",
                     "2",
                 ]);
-                encoder.configure(&mut cmd, Mode::Balanced, "1", 0);
+                encoder.configure(&mut cmd, Mode::Balanced, "1");
                 if let Ok(mut child) = cmd.args(["-f", "null", "-"]).spawn() {
                     let start = Instant::now();
                     loop {
@@ -248,7 +235,29 @@ fn detect(bin: &Path) -> Encoder {
     })
 }
 
-// Only skip re-encoding sources already suitable for the desktop player.
+pub fn final_limit(bytes: u64) -> u64 {
+    (u128::from(bytes) * 60 / 100) as u64
+}
+
+// Allow for the SVF header, title, trailer and 44-byte chunk index entries.
+fn media_limit(bytes: u64) -> u64 {
+    let limit = final_limit(bytes);
+    limit.saturating_sub(1024 + 44 * limit.div_ceil(crate::pipeline::CHUNK_SIZE as u64))
+}
+
+// Leave headroom for MP4 tables, audio overhead and encoder rate variation.
+fn rates(limit: u64, duration_ms: u64, retry: bool) -> (u64, u64) {
+    let total = if duration_ms == 0 {
+        5_096_000
+    } else {
+        (u128::from(limit) * 80 * if retry { 72 } else { 89 } / u128::from(duration_ms))
+            .min(12_096_000) as u64
+    };
+    let audio = (total / 4).clamp(32_000, 96_000);
+    (total.saturating_sub(audio).max(16_000), audio)
+}
+
+#[cfg(test)]
 fn compatible(path: &Path) -> (bool, bool) {
     let Ok(file) = std::fs::File::open(path) else {
         return (false, false);
@@ -279,35 +288,22 @@ fn compatible(path: &Path) -> (bool, bool) {
     (video && audio, audio)
 }
 
-// Aim for about 60% savings on long lectures. Bound quality changes so
-// difficult material keeps legible text even if the target cannot be met.
-fn tune(predicted: u64, original: u64) -> (i32, u64) {
-    let ratio = predicted as f64 / (original.max(1) as f64 * 0.40);
-    let delta = (6. * ratio.log2()).round().clamp(-4., 1.) as i32;
-    (
-        delta,
-        (predicted as f64 * 2f64.powf(-f64::from(delta) / 6.)) as u64,
-    )
-}
-
 struct Plan<'a> {
-    adjustment: i32,
+    limit: u64,
+    retry: bool,
     bin: &'a Path,
     input: &'a Path,
     output: &'a Path,
     mode: Mode,
     encoder: Encoder,
     threads: usize,
-    audio_copy: bool,
     resize: bool,
     duration: u64,
-    estimate: Option<u64>,
 }
 
 impl Plan<'_> {
     fn run(
         &self,
-        sample: Option<u64>,
         control: &impl Fn() -> Action,
         report: &mut impl FnMut(Progress),
     ) -> Result<(), String> {
@@ -315,15 +311,9 @@ impl Plan<'_> {
         let threads = self.threads.to_string();
         let decode = self.threads.min(3).to_string();
         cmd.args(["-threads", &decode, "-filter_threads", &decode]);
-        if let Some(ms) = sample {
-            cmd.args(["-ss", &format!("{:.3}", ms as f64 / 1000.)]);
-        }
         cmd.arg("-i")
             .arg(self.input)
             .args(["-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn"]);
-        if sample.is_some() {
-            cmd.args(["-t", "3"]);
-        }
         if self.resize {
             cmd.args([
                 "-vf",
@@ -332,13 +322,23 @@ impl Plan<'_> {
         } else {
             cmd.args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]);
         }
-        self.encoder
-            .configure(&mut cmd, self.mode, &threads, self.adjustment);
-        if self.audio_copy {
-            cmd.args(["-c:a", "copy"]);
-        } else {
-            cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+        self.encoder.configure(&mut cmd, self.mode, &threads);
+        let (video, audio) = rates(self.limit, self.duration, self.retry);
+        if self.encoder != Encoder::Cpu {
+            cmd.args(["-b:v", &(video * 9 / 10).to_string()]);
         }
+        cmd.args([
+            "-maxrate",
+            &video.to_string(),
+            "-bufsize",
+            &video.to_string(),
+            "-c:a",
+            "aac",
+            "-b:a",
+            &audio.to_string(),
+            "-ac",
+            if audio < 64000 { "1" } else { "2" },
+        ]);
         cmd.args([
             "-movflags",
             "+faststart",
@@ -375,8 +375,8 @@ impl Plan<'_> {
         let mut last = Instant::now();
         let mut sampled = last;
         let mut busy = false;
-        let label = if sample.is_some() {
-            "Checking savings"
+        let label = if self.retry {
+            "Retrying at lower bitrate"
         } else {
             "Compressing"
         };
@@ -427,14 +427,11 @@ impl Plan<'_> {
                     break Err(e);
                 }
             }
-            if sample.is_some() && elapsed.as_secs() > 60 {
-                break Err("Sample timed out".into());
-            }
             let update = rx.try_iter().last();
             if initial || update.is_some() {
                 initial = false;
                 processed = update.unwrap_or(processed);
-                let fraction = if self.duration == 0 || sample.is_some() {
+                let fraction = if self.duration == 0 {
                     0.
                 } else {
                     (processed as f64 / self.duration as f64).min(0.99)
@@ -451,7 +448,7 @@ impl Plan<'_> {
                     ),
                     percent: fraction as f32 * 100.,
                     eta,
-                    estimate: self.estimate,
+                    estimate: Some(self.limit),
                 });
             }
             thread::sleep(Duration::from_millis(150));
@@ -473,22 +470,13 @@ pub fn compress_video(
     mut report: impl FnMut(Progress),
 ) -> Result<Outcome, String> {
     let size = input.metadata().map_err(|e| e.to_string())?.len();
-    let skipped = |reason: &str| {
-        Ok(Outcome {
-            path: None,
-            note: reason.to_string(),
-        })
-    };
-    let (can_keep, audio_copy) = compatible(input);
+    let limit = media_limit(size);
     let resize =
         options.limit_1080p && (meta.width > 1920 || meta.height > 1080 || meta.width == 0);
-    if size < 5 * 1024 * 1024 && !resize && can_keep {
-        return skipped("Under 5 MiB. Kept the original video.");
-    }
     let machine = Machine::current();
     let mode = machine.choose(options.mode);
     let duration = meta.duration_ms;
-    let bin = find_ffmpeg().ok_or("FFmpeg missing. Reinstall Encryptor or disable compression.")?;
+    let bin = find_ffmpeg().ok_or("FFmpeg missing. Reinstall Encryptor.")?;
     let encoder = if options.cpu_only {
         Encoder::Cpu
     } else {
@@ -512,71 +500,56 @@ pub fn compress_video(
         .map_err(|e| e.to_string())?
         .into_temp_path();
     let mut plan = Plan {
-        adjustment: 0,
+        limit,
+        retry: false,
         bin: &bin,
         input,
         output: &tmp,
         mode,
         encoder,
         threads: mode.threads(machine.cores),
-        audio_copy,
         resize,
         duration,
-        estimate: None,
     };
-    let mut fallback = false;
-    let mut run = |plan: &mut Plan<'_>, sample: Option<u64>| {
-        let first = plan.run(sample, &control, &mut report);
-        if first.is_err() && plan.encoder != Encoder::Cpu && control() != Action::Cancel {
-            plan.encoder = Encoder::Cpu;
-            fallback = true;
-            plan.run(sample, &control, &mut report)
-        } else {
-            first
-        }
-    };
-    // Sample two different sections only for long videos. A short or
-    // non-representative sample must never cause a partial file to be saved.
-    if duration >= 180_000 && can_keep && !resize {
-        let mut bytes = 0u64;
-        for offset in [duration / 4, duration / 4 * 3] {
-            if run(&mut plan, Some(offset)).is_err() {
-                if control() == Action::Cancel {
-                    return Err("Cancelled".into());
-                }
-                bytes = 0;
-                break;
-            }
-            bytes += tmp.metadata().map_err(|e| e.to_string())?.len();
-        }
-        if bytes > 0 {
-            let predicted = bytes.saturating_mul(duration) / 6000;
-            let (delta, estimate) = tune(predicted, size);
-            plan.adjustment = delta;
-            plan.estimate = Some(estimate);
-            if predicted >= size.saturating_mul(95) / 100 {
-                return skipped(
-                    "Sampled two sections. Expected savings below 5%, so the original was kept.",
-                );
-            }
-        }
-    }
     check_space(
         tmp.parent().unwrap(),
-        plan.estimate.unwrap_or(size).min(size),
+        if duration == 0 { size } else { limit },
     )?;
-    run(&mut plan, None)?;
-    let actual = tmp.metadata().map_err(|e| e.to_string())?.len();
-    let output = crate::mp4_probe::probe(&tmp).map_err(|e| e.to_string())?;
-    if actual == 0
-        || output.width == 0
-        || output.duration_ms == 0
-        || (duration > 5000 && output.duration_ms + 2000 < duration)
-    {
-        return Err("Compressed video was incomplete. Original file preserved.".into());
-    }
-    if actual >= size && can_keep && !resize {
-        return skipped("No size reduction. Kept the original video.");
+    let mut fallback = false;
+    loop {
+        if control() == Action::Cancel {
+            return Err("Cancelled".into());
+        }
+        if let Err(error) = plan.run(&control, &mut report) {
+            if plan.encoder == Encoder::Cpu || control() == Action::Cancel {
+                return Err(error);
+            }
+            plan.encoder = Encoder::Cpu;
+            fallback = true;
+            continue;
+        }
+        let actual = tmp.metadata().map_err(|e| e.to_string())?.len();
+        let output = crate::mp4_probe::probe(&tmp).map_err(|e| e.to_string())?;
+        if actual == 0
+            || output.width == 0
+            || output.duration_ms == 0
+            || output.duration_ms + (plan.duration / 100).clamp(250, 2000) < plan.duration
+        {
+            return Err("Compressed video was incomplete. Original file preserved.".into());
+        }
+        if actual <= limit {
+            break;
+        }
+        if plan.retry {
+            return Err(
+                "Could not reduce this video by 40%. No encrypted file saved. Original preserved."
+                    .into(),
+            );
+        }
+        // Always retry from the source, never transcode a lossy result twice.
+        plan.retry = true;
+        plan.encoder = Encoder::Cpu;
+        plan.duration = output.duration_ms;
     }
     let note = format!(
         "{:?} · {}{}",
@@ -588,10 +561,7 @@ pub fn compress_video(
             ""
         }
     );
-    Ok(Outcome {
-        path: Some(tmp),
-        note,
-    })
+    Ok(Outcome { path: tmp, note })
 }
 
 #[cfg(test)]
@@ -600,10 +570,11 @@ mod tests {
     use crate::mp4_probe::probe;
 
     #[test]
-    fn size_target_never_forces_extreme_quality() {
-        assert_eq!(tune(400, 1000), (0, 400));
-        assert_eq!(tune(900, 1000).0, 1);
-        assert_eq!(tune(100, 1000).0, -4);
+    fn size_budget_includes_container_and_rounds_down() {
+        assert_eq!(final_limit(200_000_001), 120_000_000);
+        assert!(media_limit(200_000_000) < 120_000_000);
+        assert_eq!(media_limit(50), 0);
+        assert!(rates(1000000, 10000, true).0 < rates(1000000, 10000, false).0);
     }
 
     #[test]
@@ -653,12 +624,7 @@ mod tests {
         if std::env::var_os("SVP_TEST_FALLBACK").is_some() {
             assert!(result.note.contains("Software fallback"));
         }
-        if std::env::var_os("SVP_TEST_SKIP").is_some() {
-            assert!(result.path.is_none());
-            assert!(result.note.contains("Sampled"));
-            return;
-        }
-        let compressed = result.path.expect("compressible fixture");
+        let compressed = result.path;
         let meta = probe(&compressed).unwrap();
         if options.limit_1080p {
             assert!(meta.width <= 1920 && meta.height <= 1080);
@@ -675,6 +641,7 @@ mod tests {
         let output_path = crate::pipeline::encrypted_path(dir.path(), &file);
         let master_key = [0x45; 32];
         let job = crate::pipeline::EncryptJobInputs {
+            max_output_size: final_limit(initial),
             input_path: compressed.to_path_buf(),
             output_path: output_path.clone(),
             video_id: uuid::Uuid::new_v4(),
@@ -685,6 +652,9 @@ mod tests {
             meta,
         };
         crate::pipeline::encrypt_to_svf(job, |_, _| Ok(())).unwrap();
+        let saved = output_path.metadata().unwrap().len();
+        eprintln!("Final SVF {saved} bytes");
+        assert!(saved <= final_limit(initial));
         let mut svf = svf_core::SvfFile::open(&output_path).unwrap();
         let key = svf_core::SecureKey::derive_video_key(
             &master_key,

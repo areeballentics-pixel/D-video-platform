@@ -259,8 +259,6 @@ pub struct StartJobInput {
     /// If None, a new UUID is generated and a brand-new Video row is created
     /// when the encryption is registered with the server.
     pub existing_video_id: Option<String>,
-    #[serde(default)]
-    pub compress: Option<bool>,
 }
 
 
@@ -344,7 +342,6 @@ pub async fn start_encryption_job(
     let job = state.jobs.add(job);
     jobs::emit_update(&app, &job);
 
-    let compress = input.compress.unwrap_or(true);
     let master_key = *state.master_key.lock().await.as_ref().expect("checked above");
 
     spawn_pipeline_task(
@@ -359,7 +356,6 @@ pub async fn start_encryption_job(
         tenant_id,
         master_key,
         quality_label,
-        compress,
     );
 
     Ok(job)
@@ -590,8 +586,6 @@ pub struct StartFolderBatchInput {
     pub folder_path: String,
     /// If empty or None, the folder's own name is used as the batch name.
     pub batch_name: Option<String>,
-    #[serde(default)]
-    pub compress: Option<bool>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -629,7 +623,6 @@ pub async fn start_folder_batch(
         ));
     }
 
-    let compress = input.compress.unwrap_or(true);
 
     // -- 2. Resolve batch name -------------------------------------------------
     let folder = std::path::Path::new(&input.folder_path);
@@ -755,7 +748,6 @@ pub async fn start_folder_batch(
             tenant_id,
             master_key,
             quality_label,
-            compress,
         );
 
         queued_jobs.push(job);
@@ -784,7 +776,6 @@ fn spawn_pipeline_task(
     tenant_id: Uuid,
     master_key: [u8; 32],
     quality_label: String,
-    compress: bool,
 ) {
     let job_id = runner_job.id.clone();
 
@@ -811,9 +802,7 @@ fn spawn_pipeline_task(
 
         let original = PathBuf::from(&runner_job.input_path);
         let orig_size = original.metadata().map(|m| m.len()).unwrap_or_default();
-        let mut temporary = None;
-        let mut note = None;
-        if compress {
+        let outcome = {
             let jobs = jobs_reg.clone();
             let id = job_id.clone();
             let app = app_handle.clone();
@@ -837,21 +826,18 @@ fn spawn_pipeline_task(
                     })
             }).await;
             match result.map_err(|e| e.to_string()).and_then(|outcome| outcome) {
-                Ok(outcome) => {
-                    temporary = outcome.path;
-                    note = Some(outcome.note);
-                }
+                Ok(outcome) => outcome,
                 Err(message) => {
                     fail_job(&jobs_reg, &app_handle, &job_id, format!("Compression stopped: {message}"));
                     return;
                 }
             }
-        }
-        let actual_input_path = temporary.as_ref().map(|path| path.to_path_buf()).unwrap_or(original);
-        let final_meta = if temporary.is_some() {
-            mp4_probe::probe(&actual_input_path).unwrap_or(meta)
-        } else { meta };
-        let quality_label = if temporary.is_some() && runner_job.optimization.limit_1080p {
+        };
+        let temporary = outcome.path;
+        let note = Some(outcome.note);
+        let actual_input_path = temporary.to_path_buf();
+        let final_meta = mp4_probe::probe(&actual_input_path).unwrap_or(meta);
+        let quality_label = if runner_job.optimization.limit_1080p {
             final_meta.quality_label.clone()
         } else {
             quality_label
@@ -877,6 +863,7 @@ fn spawn_pipeline_task(
         }
 
         let inputs = EncryptJobInputs {
+            max_output_size: crate::compress::final_limit(orig_size),
             input_path: actual_input_path.clone(),
             output_path: output_path.clone(),
             video_id,
@@ -1000,8 +987,6 @@ pub struct AddWatchedFolderInput {
     pub batch_name: String,
     #[serde(default)]
     pub auto_create_course: bool,
-    #[serde(default)]
-    pub compress: Option<bool>,
 }
 
 #[tauri::command]
@@ -1048,7 +1033,6 @@ pub async fn add_watched_folder(
         auto_create_course: input.auto_create_course,
         last_scanned_at: None,
         last_status: Some("Active".into()),
-        compress: input.compress.unwrap_or(true),
     };
 
     cfg.watched_folders.push(item.clone());
@@ -1086,11 +1070,11 @@ pub async fn remove_watched_folder(
 pub async fn scan_watched_folders_now(
     app: AppHandle,
 ) -> Result<usize, AppError> {
-    scan_watched_folders_internal(&app).await
+    scan_watched_folders_internal(&app, true).await
 }
 
 /// Periodic background watcher scanner
-pub async fn scan_watched_folders_internal(app: &AppHandle) -> Result<usize, AppError> {
+pub async fn scan_watched_folders_internal(app: &AppHandle, manual: bool) -> Result<usize, AppError> {
     let state = app.state::<AppState>();
 
     // Guard: master key & tenant must be confirmed
@@ -1187,10 +1171,13 @@ pub async fn scan_watched_folders_internal(app: &AppHandle) -> Result<usize, App
                 }
             }
 
-            // Skip if currently in job queue
+            // Avoid an endless retry loop on failed or cancelled watch jobs.
             let active_jobs = state.jobs.list();
             if active_jobs.iter().any(|j| {
-                j.input_path == path_str && (j.status == "queued" || j.status == "running")
+                j.input_path == path_str && (matches!(j.status.as_str(), status::QUEUED | status::RUNNING)
+                    || (!manual && j.batch_id.as_deref() == Some(&format!("watch-{}", wf.id))
+                        && matches!(j.status.as_str(), status::FAILED | status::CANCELLED)
+                        && video_path.metadata().map(|m| m.len() == j.original_size).unwrap_or(true)))
             }) {
                 continue;
             }
@@ -1235,7 +1222,6 @@ pub async fn scan_watched_folders_internal(app: &AppHandle) -> Result<usize, App
                 tenant_id,
                 master_key,
                 quality_label,
-                wf.compress,
             );
 
             total_queued += 1;

@@ -11,8 +11,6 @@ pub struct WatchedFolderConfig {
     pub last_scanned_at: Option<String>,
     #[serde(default)]
     pub last_status: Option<String>,
-    #[serde(default = "default_true")]
-    pub compress: bool,
 }
 
 fn default_true() -> bool {

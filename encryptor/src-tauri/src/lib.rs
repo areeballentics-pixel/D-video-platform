@@ -61,7 +61,7 @@ pub fn run() {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
                 loop {
                     interval.tick().await;
-                    let _ = commands::scan_watched_folders_internal(&app_for_watcher).await;
+                    let _ = commands::scan_watched_folders_internal(&app_for_watcher, false).await;
                 }
             });
 

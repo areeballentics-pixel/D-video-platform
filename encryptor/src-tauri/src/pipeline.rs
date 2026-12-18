@@ -40,6 +40,7 @@ pub fn quality_label_to_int(label: &str) -> u16 {
 
 /// Inputs the encryptor app gathers per job.
 pub struct EncryptJobInputs {
+    pub max_output_size: u64,
     pub input_path: std::path::PathBuf,
     pub output_path: std::path::PathBuf,
     pub video_id: Uuid,
@@ -169,6 +170,9 @@ pub fn encrypt_to_svf<F: FnMut(u64, u64) -> Result<(), AppError>>(
     content_hash_arr.copy_from_slice(&content_hash);
 
     writer.finalize(content_hash_arr)?;
+    if staged.metadata()?.len() > job.max_output_size {
+        return Err(AppError::Validation("Encrypted file missed the required 40% reduction. No output saved.".into()));
+    }
     staged.persist_noclobber(&job.output_path).map_err(|err| {
         if err.error.kind() == std::io::ErrorKind::AlreadyExists {
             AppError::Validation(format!("{} already exists. The file was not replaced.", job.output_path.display()))
@@ -255,6 +259,7 @@ mod tests {
         };
 
         let job = || EncryptJobInputs {
+            max_output_size: u64::MAX,
             input_path: input_path.clone(),
             output_path: output_path.clone(),
             video_id,
@@ -264,6 +269,10 @@ mod tests {
             quality_label: meta.quality_label.clone(),
             meta: meta.clone(),
         };
+        let mut oversized = job();
+        oversized.max_output_size = input_path.metadata().unwrap().len();
+        assert!(encrypt_to_svf(oversized, |_, _| Ok(())).unwrap_err().to_string().contains("40%"));
+        assert!(!output_path.exists());
         let cancelled = encrypt_to_svf(job(), |_, _| Err(AppError::Job("cancelled".into())));
         assert!(cancelled.is_err());
         assert!(!output_path.exists());

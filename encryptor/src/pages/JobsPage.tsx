@@ -64,9 +64,6 @@ export default function JobsPage() {
   const [customTitle, setCustomTitle] = useState("");
   const [singleSubmitting, setSingleSubmitting] = useState(false);
   const [singleError, setSingleError] = useState("");
-  const [compressSingle, setCompressSingle] = useState(true);
-  const [compressBatch, setCompressBatch] = useState(true);
-  const [compressWatch, setCompressWatch] = useState(true);
   const options = useAppStore(s => s.status?.optimization);
   const [ffmpegStatus, setFfmpegStatus] = useState<Awaited<ReturnType<typeof tauri.checkFfmpegStatus>> | null>(null);
 
@@ -158,7 +155,7 @@ export default function JobsPage() {
     if (!newWatchPath) return;
     setWatchMessage("");
     try {
-      await tauri.addWatchedFolder(newWatchPath, newWatchName || "Batch", true, compressWatch);
+      await tauri.addWatchedFolder(newWatchPath, newWatchName || "Batch", true);
       setNewWatchPath(null);
       setNewWatchName("");
       setWatchMessage("Watched folder added! Videos dropped here will be auto-encrypted.");
@@ -296,7 +293,7 @@ export default function JobsPage() {
       const base = pickedFile.replace(/\\/g, "/").split("/").pop() || "video";
       const autoTitle = base.lastIndexOf(".") !== -1 ? base.substring(0, base.lastIndexOf(".")) : base;
       const title = customTitle.trim() || autoTitle || "video";
-      const job = await tauri.startEncryptionJob(pickedFile, title, undefined, undefined, compressSingle);
+      const job = await tauri.startEncryptionJob(pickedFile, title);
       setJobs((prev) => [job, ...prev]);
       setPickedFile(null);
       setCustomTitle("");
@@ -364,7 +361,7 @@ export default function JobsPage() {
       }
 
       // Step 2: Queue all videos in the folder for encryption
-      const result = await tauri.startFolderBatch(batch.folderPath, batchName, compressBatch);
+      const result = await tauri.startFolderBatch(batch.folderPath, batchName);
 
       // Step 3: Register batch in batchCourseMap
       saveBatchCourseMap((prev) => ({
@@ -438,7 +435,7 @@ export default function JobsPage() {
             </div>
           )}
           {ffmpegStatus && !ffmpegStatus.available && (
-            <span className="text-xs text-amber-300">FFmpeg missing. Reinstall or turn off compression.</span>
+            <span className="text-xs text-amber-300">FFmpeg missing. Reinstall Encryptor to continue.</span>
           )}
           <div className="flex rounded-lg bg-slate-900 p-1 border border-slate-800">
           <button
@@ -481,6 +478,10 @@ export default function JobsPage() {
         </div>
       </div>
 
+      <p className="text-xs leading-5 text-slate-300">
+        Every encrypted file must be at least 40% smaller than the original.
+        Compression can soften fine details. If both attempts miss the target, no file is saved.
+      </p>
       {options && ffmpegStatus && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-3 text-xs text-slate-400">
           <div>
@@ -536,25 +537,6 @@ export default function JobsPage() {
             The encrypted file keeps the original filename with a .svf extension. Editing the title only changes what students see.
           </p>
 
-          <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
-            <label className="flex items-center gap-2.5 cursor-pointer select-none text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={compressSingle}
-                onChange={(e) => setCompressSingle(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
-              />
-              <span className="font-semibold text-slate-200">
-                Compress video before encryption
-              </span>
-              <span className="rounded bg-indigo-950/80 border border-indigo-700/60 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
-                H.264 + AAC
-              </span>
-            </label>
-            <p className="mt-1 pl-6 text-[11px] text-slate-500">
-              Compresses locally using H.264. Savings depend on the original video. Long compatible videos are sampled first.
-            </p>
-          </div>
 
           <button
             type="button"
@@ -646,25 +628,6 @@ export default function JobsPage() {
             </label>
           </div>
 
-          <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
-            <label className="flex items-center gap-2.5 cursor-pointer select-none text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={compressBatch}
-                onChange={(e) => setCompressBatch(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
-              />
-              <span className="font-semibold text-slate-200">
-                Compress all videos before encryption
-              </span>
-              <span className="rounded bg-indigo-950/80 border border-indigo-700/60 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
-                H.264 + AAC
-              </span>
-            </label>
-            <p className="mt-1 pl-6 text-[11px] text-slate-500">
-              Files under 5 MiB normally skip compression. Compatible videos with little potential savings keep their original quality.
-            </p>
-          </div>
 
           <button
             type="button"
@@ -737,17 +700,6 @@ export default function JobsPage() {
               </button>
             </div>
 
-            <label className="flex items-center gap-2 cursor-pointer select-none text-xs text-slate-300 pt-1">
-              <input
-                type="checkbox"
-                checked={compressWatch}
-                onChange={(e) => setCompressWatch(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
-              />
-              <span className="text-slate-300">
-                Auto-compress incoming videos before encryption
-              </span>
-            </label>
             {newWatchPath && (
               <p className="text-[11px] text-slate-400 truncate">
                 Selected: <span className="font-mono text-slate-300">{newWatchPath}</span>
@@ -1053,7 +1005,7 @@ function JobCard({
               <span>About {job.eta_seconds < 60 ? job.eta_seconds + "s" : Math.ceil(job.eta_seconds / 60) + " min"} left in stage</span>
             )}
             <span>
-              {job.estimate ? "Estimated " + (job.estimate / 1048576).toFixed(1) + " MiB" :
+              {job.estimate ? "Video size limit " + (job.estimate / 1048576).toFixed(1) + " MiB" :
                 job.stage?.startsWith("Encrypting") ? mbProcessed + " / " + mbTotal + " MiB" : mbTotal + " MiB"}
             </span>
             <span className="font-semibold">{percent}%</span>
